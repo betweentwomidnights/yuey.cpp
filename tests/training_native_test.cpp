@@ -136,6 +136,7 @@ public:
     ~FixtureGguf() { gguf_free(file_); ggml_free(context_); }
     void string(const char * key, const std::string & value) { gguf_set_val_str(file_, key, value.c_str()); }
     void u32(const char * key, std::uint32_t value) { gguf_set_val_u32(file_, key, value); }
+    void f32(const char * key, float value) { gguf_set_val_f32(file_, key, value); }
     ggml_tensor * tensor(const char * name, ggml_type type, std::vector<int64_t> ne, const void * data = nullptr) {
         ggml_tensor * t = ne.size() == 1 ? ggml_new_tensor_1d(context_, type, ne[0])
                         : ne.size() == 2 ? ggml_new_tensor_2d(context_, type, ne[0], ne[1])
@@ -963,6 +964,135 @@ void vae_targets(const fs::path & encoder, const fs::path & model, const std::st
     assert(slurp(target) == bytes);
 }
 
+// --- optional instrumental companion ------------------------------------------------
+
+// A finished run's selected pair, ready to publish, recording these settings.
+fs::path finished_run(const fs::path & root, const std::string & id, const std::string & settings) {
+    const auto run = root / "runs" / id;
+    const auto adapter = [&](const fs::path & path, const char * tensor) {
+        FixtureGguf file("yue2_lora");
+        file.string("yue2.adapter.type", "lora");
+        file.string("yue2.adapter.base_sha256", "base");
+        file.u32("yue2.adapter.rank", 2);
+        file.f32("yue2.adapter.alpha", 2);
+        const float zero[4] = {};
+        file.tensor(tensor, GGML_TYPE_F32, {2, 2}, zero);
+        fs::create_directories(path.parent_path());
+        file.save(path);
+        return "{\"adapter\":" + json::quote(path.u8string()) + ",\"adapter_sha256\":" + json::quote(training::sha256_file(path)) + "}";
+    };
+    const auto ar = adapter(run / "ar.gguf", "blk.0.attn_q.lora_a");
+    const auto nar = adapter(run / "nar.gguf", "blk.0.nar_attn_q.lora_a");
+    write(run / "runtime.json", "{\"models_dir\":" + json::quote((root / "models").u8string()) +
+          ",\"models\":{\"companion\":" + json::quote((root / "companion.gguf").u8string()) + "}}");
+    write(run / "request.json", "{\"id\":" + json::quote(id) + "}");
+    write(run / "state.json", "{\"name\":" + json::quote(id) + ",\"settings\":" + settings + ",\"ar_selection\":" + ar + ",\"nar_selection\":" + nar + "}");
+    write(run / "data" / "lora" / "prompts.json", R"({"dice":{"instrumental":["t. Instrumental music. Math rock."]}})");
+    return run;
+}
+
+void optional_companion() {
+    // Settings: the companion is on unless a request says "none", and only
+    // "none" is recorded, so default runs keep their settings and hashes.
+    const auto settings = [](const std::string & request) { return training::settings(parse(request)); };
+    const auto with = settings(R"({"id":"run","recipe_version":5})");
+    assert(!with.object.count("companion") && training::trains_with_companion(with));
+    assert(training::python_equal(with, settings(R"({"id":"run","recipe_version":5,"companion":"instrumental"})")));
+    const auto bare = settings(R"({"id":"run","recipe_version":5,"companion":"none"})");
+    assert(text(bare, "companion") == "none" && !training::trains_with_companion(bare));
+    for (const char * request : {R"({"id":"s","companion":"other"})", R"({"id":"s","companion":false})", R"({"id":"s","companion":null})"}) {
+        assert(rejection([&] { settings(request); }) == "companion must be instrumental or none");
+    }
+    const auto models = parse(R"({"base":"b","companion":"c","vae":"v"})");
+    assert(training::python_equal(training::run_models(models, with), models));
+    const auto bare_models = training::run_models(models, bare);
+    assert(!bare_models.object.count("companion") && text(bare_models, "base") == "b" && text(bare_models, "vae") == "v");
+
+    // AR: a run without the companion fixes no adapter, so its teacher names none.
+    const auto teacher = [](const char * companion) {
+        return fit::teacher_args("t", "id", parse(std::string(R"({"base_sha256":"base","companion_sha256":)") + companion + "}"));
+    };
+    const auto named = teacher(R"("companion")");
+    assert(*(std::find(named.begin(), named.end(), "--teacher-companion-sha256") + 1) == "companion");
+    const auto unnamed = teacher("null");
+    assert(std::find(unnamed.begin(), unnamed.end(), "--teacher-companion-sha256") == unnamed.end());
+    assert(*(std::find(unnamed.begin(), unnamed.end(), "--teacher-base-sha256") + 1) == "base");
+    const auto resolved = fit::teacher_identity(parse(R"({"base_sha256":"b","companion_sha256":null,"dataset_sha256":"d","runtime":{}})"),
+                                                "cuda", 1, json::from_integer(2), "f32");
+    assert(resolved.object.at("companion_sha256").type == json::Type::null);
+
+    // NAR conditioning: the frozen stack is the AR alone, and a cache made
+    // with one stack never verifies against the other.
+    {
+        Folder folder("bare-cache");
+        const auto & root = folder.path();
+        const std::int32_t prefix[] = {1, 2}, codes[] = {3, 4};
+        const std::vector<float> clean(2 * 64, 0.0F);
+        write(root / "prefix", std::string(reinterpret_cast<const char *>(prefix), sizeof(prefix)));
+        write(root / "codes", std::string(reinterpret_cast<const char *>(codes), sizeof(codes)));
+        write(root / "means", std::string(reinterpret_cast<const char *>(clean.data()), clean.size() * sizeof(float)));
+        const auto row = parse("{\"prefix\":" + json::quote(root.u8string() + "/prefix") + ",\"codes\":" + json::quote(root.u8string() + "/codes") + ",\"frames\":2}");
+        const auto target = parse("{\"means\":" + json::quote(root.u8string() + "/means") + "}");
+        const auto base = root / "base", common = root / "common", adapter = root / "ar";
+        const auto cache = [&](const std::string & name, const std::string & adapters) {
+            FixtureGguf file("yue2_nar_sample");
+            file.string("yue2.training.cache.identity", "key");
+            file.string("yue2.training.model", base.u8string());
+            file.string("yue2.training.fixed_adapters", "");
+            file.string("yue2.training.conditioning_adapters", adapters);
+            file.u32("yue2.training.ar_tokens", 5);
+            file.tensor("prefix", GGML_TYPE_I32, {2}, prefix);
+            file.tensor("codes", GGML_TYPE_I32, {2}, codes);
+            file.tensor("clean", GGML_TYPE_F32, {64, 2}, clean.data());
+            file.tensor("keys", GGML_TYPE_F16, {128, 5, 8, 28});
+            file.tensor("values", GGML_TYPE_F16, {128, 5, 8, 28});
+            const auto path = root / (name + ".gguf");
+            file.save(path);
+            return path;
+        };
+        const auto alone = cache("alone", training::resolved_path(adapter) + "=1.000000\n");
+        const auto stacked = cache("stacked", training::resolved_path(common) + "=1.000000\n" + training::resolved_path(adapter) + "=1.000000\n");
+        conditioning::verify_cache(alone, "key", row, target, base, std::nullopt, adapter, "f16");
+        conditioning::verify_cache(stacked, "key", row, target, base, common, adapter, "f16");
+        assert(contains(rejection([&] { conditioning::verify_cache(alone, "key", row, target, base, common, adapter, "f16"); }), "frozen adapters differ"));
+        assert(contains(rejection([&] { conditioning::verify_cache(stacked, "key", row, target, base, std::nullopt, adapter, "f16"); }), "frozen adapters differ"));
+    }
+    {
+        // Rolling regeneration hands the native tool the same one-adapter stack.
+        const auto self = training::current_executable();
+        Folder folder("bare-rolling");
+        training::set_environment("YUE2_FAKE_BATCH", "record");
+        write(folder.path() / "run" / "dataset.json", R"({"identity":{"device":"cuda","threads":6,"kv_type":"f16","prefill_batch":0}})");
+        auto row = parse(R"({"prefix":"p","codes":"c","means":"m","cache_identity":"i"})");
+        row.object["cache"] = json::from_string((folder.path() / "run" / "a" / "sample.gguf").u8string());
+        rejection([&] { training::materialize(folder.path() / "run" / "dataset.json", {row}, self, "b.gguf", std::nullopt, "a.gguf", std::nullopt); });
+        const auto command = slurp(folder.path() / "run" / "fake-command.txt");
+        std::size_t count = 0;
+        for (auto at = command.find("--conditioning-lora\n"); at != std::string::npos; at = command.find("--conditioning-lora\n", at + 1)) ++count;
+        assert(count == 1 && contains(command, "--conditioning-lora\n" + training::resolved_path("a.gguf") + "\n"));
+    }
+
+    // Publication records the choice: a companion object, or null.
+    {
+        Folder folder("publish-companion");
+        const auto & root = folder.path();
+        write(root / "companion.gguf", "companion");
+        const auto stacked = training::publish(finished_run(root, "stacked", R"({"family":"lora","trigger":"t"})"));
+        const auto & companion = stacked.object.at("companion");
+        assert(companion.type == json::Type::object && text(companion, "name") == "companion.gguf" && text(companion, "order") == "before-style");
+        assert(text(companion, "sha256") == training::sha256_hex("companion") && stacked.object.at("instrumental").boolean);
+        // The companion need not be installed for a style trained without it.
+        fs::remove(root / "companion.gguf");
+        const auto bare_style = training::publish(finished_run(root, "bare", R"({"family":"lora","trigger":"t","companion":"none"})"));
+        assert(bare_style.object.at("companion").type == json::Type::null && bare_style.object.at("instrumental").boolean);
+        assert(text(bare_style.object.at("settings"), "companion") == "none");
+        assert(bare_style.object.at("prompts").array.size() == 1);
+        const auto sidecar = json::parse(slurp(root / "models" / "bare-F32-LoRA.training.json"));
+        assert(sidecar.object.count("companion") && sidecar.object.at("companion").type == json::Type::null);
+    }
+    training::set_environment("YUE2_FAKE_BATCH", "");
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -985,6 +1115,7 @@ int main(int argc, char ** argv) {
     status_survives_reader_lock();
 #endif
     settings_and_inventory();
+    optional_companion();
 #if defined(_WIN32) || defined(__linux__)
     // Last: the workflow puts this process in its job object on Windows.
     cache_release();

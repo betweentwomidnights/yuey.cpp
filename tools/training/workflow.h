@@ -20,6 +20,16 @@ namespace json = server::json;
 // std::invalid_argument with the same messages.
 json::Value settings(const json::Value & request);
 
+// Whether a run trains on top of the frozen instrumental companion adapter
+// (runtime models.companion). The default is yes; a request's
+// "companion":"none" trains the style against the bare base. Settings record
+// only the non-default choice, so every earlier run keeps its identity.
+bool trains_with_companion(const json::Value & options);
+
+// The runtime's models as a run of these settings uses them: without the
+// companion when the run trains without it.
+json::Value run_models(const json::Value & models, const json::Value & options);
+
 // Rows of a prepared training dataset (data/dataset.json) that are eligible.
 std::vector<json::Value> eligible_rows(const json::Value & dataset);
 

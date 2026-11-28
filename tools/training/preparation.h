@@ -57,7 +57,7 @@ void prepare_conditioning(const ConditioningOptions & options);
 // byte-identical to the one preparation recorded. Returns how many it made.
 long long materialize(const std::filesystem::path & manifest, const std::vector<server::json::Value> & rows,
                       const std::filesystem::path & binary, const std::filesystem::path & base,
-                      const std::filesystem::path & common, const std::filesystem::path & adapter,
+                      const std::optional<std::filesystem::path> & common, const std::filesystem::path & adapter,
                       const std::optional<std::filesystem::path> & stop_file);
 
 // Python's == on JSON values: numbers by value (1 == 1.0), objects by members.

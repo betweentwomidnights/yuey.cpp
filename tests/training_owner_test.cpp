@@ -43,6 +43,12 @@ int main() {
     try { training::catalog_companion(json::parse("{\"companion\":{\"strength\":0.5}}"),root/"models",root/"runs"); }
     catch(const std::invalid_argument &) { rejected=true; }
     assert(rejected);
+    // Only a trained style that names a companion is restricted to it; one
+    // trained with "companion":"none" records null and renders like any adapter.
+    assert(training::requires_companion(json::parse(R"({"format":"yue2-trained-style-v1","companion":{"name":"common.gguf"}})")));
+    assert(training::requires_companion(json::parse(R"({"format":"yue2-trained-style-v1"})")));
+    assert(!training::requires_companion(json::parse(R"({"format":"yue2-trained-style-v1","companion":null,"instrumental":true})")));
+    assert(!training::requires_companion(json::parse(R"({"format":"other","companion":{"name":"common.gguf"}})")));
     assert(fs::canonical(root).parent_path()==fs::canonical(fs::temp_directory_path()));
     fs::remove_all(root);
     std::cout<<"Training owner adoption, stop and PID-reuse guards passed\n";

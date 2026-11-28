@@ -384,6 +384,32 @@ When the standard published filenames are present in `--adapters-dir` (the
 models directory by default), the server discovers both official optional
 adapters automatically. Explicit flags or environment variables take priority.
 
+#### Trained styles
+
+A style published by the [trainer](training.md) has a `.training.json` sidecar
+(format `yue2-trained-style-v1`), and `/loras` returns it under `training`. The
+server decides how to render a style passed in `render_loras` from the
+sidecar's `companion` field, not from the format alone:
+
+- **`companion` is an object** (the default recipe): the style was trained on
+  top of the frozen instrumental companion. The request must be instrumental:
+  `lyrics` are refused ("this trained style requires an instrumental request"),
+  as is `use_instrumental_adapter: false`. The server puts the companion first
+  among `loras` at strength 1, forces `instrumental: true` and full symbolic
+  planning, and uses a full score for covers. A sidecar of this format with no
+  `companion` key is treated the same way.
+- **`companion` is `null`** (trained with `"companion": "none"`): the style takes
+  ordinary requests. Lyrics are allowed, including the literal `[Instrumental]`,
+  and `instrumental` may be false or true. With `instrumental: true`, the
+  configured instrumental adapter is stacked as for any instrumental request,
+  so the companion plans and also renders beneath a style that was not trained
+  on it. That composition is untested; listen before relying on it.
+
+The sidecar's `instrumental` field only says the training windows were
+prepared as instrumental music, and is `true` for both kinds. A client that
+locks its instrumental toggle for a style should key on `companion` being
+non-null.
+
 - **`audio_format`**: the container of the returned audio. See
   [Audio on the wire](#audio-on-the-wire).
 

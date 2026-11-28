@@ -4,6 +4,7 @@
 #include "training/preparation.h"
 #include "training/preparation_detail.h"
 #include "training/sha256.h"
+#include "training/workflow.h"
 
 #include <cstring>
 #include <fstream>
@@ -164,13 +165,22 @@ json::Value publish(const fs::path & run_path) {
         }
     }
     const auto prompts = read_json(run / "data" / text(settings, "family") / "prompts.json");
-    const auto companion = text(member(runtime, "models"), "companion");
+    // "instrumental" says how the windows were prepared: every recipe so far
+    // captions, scores and prefixes them as instrumental music. "companion" is
+    // the frozen adapter a renderer must stack before the style, or null when
+    // the style was trained against the bare base. Only a style with a
+    // companion is restricted to instrumental requests.
+    json::Value companion_record;
+    if (trains_with_companion(settings)) {
+        const auto companion = text(member(runtime, "models"), "companion");
+        companion_record = make({{"name", S(from_utf8(companion).filename().u8string())}, {"path", S(companion)},
+                                 {"sha256", S(digest(from_utf8(companion)))}, {"strength", I(1)}, {"order", S("before-style")}});
+    }
     auto result = make({{"format", S("yue2-trained-style-v1")}, {"name", member(state, "name")}, {"run", P(run)}, {"adapter", P(target)},
         {"sha256", S(digest(temporary))}, {"trigger", member(settings, "trigger")}, {"instrumental", B(true)},
         {"prompts", member(member(prompts, "dice"), "instrumental")}, {"base_sha256", S(base)},
         {"ar_sha256", member(ar_record, "adapter_sha256")}, {"nar_sha256", member(nar_record, "adapter_sha256")},
-        {"companion", make({{"name", S(from_utf8(companion).filename().u8string())}, {"path", S(companion)},
-                            {"sha256", S(digest(from_utf8(companion)))}, {"strength", I(1)}, {"order", S("before-style")}})},
+        {"companion", companion_record},
         {"settings", settings}, {"selection", S("Recording-balanced heldout semantic CE and flow MSE; user publishes after review")}});
     fs::rename(temporary, target);
     save(sidecar, result);

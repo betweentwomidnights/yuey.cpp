@@ -1280,14 +1280,16 @@ private:
             : job.inbound_format.empty() ? "wav" : job.inbound_format;
         job.loras = parse_loras(root);
         job.render_loras = parse_loras(root, "render_loras");
-        // A registered style carries a required frozen companion. Resolve it
-        // from the catalog even when styles live in a separate adapter folder;
-        // it belongs before the style and also supplies common-only planning.
+        // A registered style trained on the frozen instrumental companion
+        // carries it as a requirement. Resolve it from the catalog even when
+        // styles live in a separate adapter folder; it belongs before the
+        // style and also supplies common-only planning. A style trained
+        // without it (sidecar "companion": null) takes ordinary requests.
         for (const auto &style : job.render_loras) {
             fs::path sidecar(style.path); sidecar.replace_extension(".training.json");
             if (!fs::exists(sidecar)) continue;
             const auto metadata=json::parse(yue2::server::training::read(sidecar));
-            if (json::string(metadata,"format")!="yue2-trained-style-v1") continue;
+            if (!yue2::server::training::requires_companion(metadata)) continue;
             if (!song.lyrics.empty()) throw std::invalid_argument("this trained style requires an instrumental request");
             if (!json::boolean(root,"use_instrumental_adapter",true))
                 throw std::invalid_argument("this trained style requires its frozen instrumental companion");

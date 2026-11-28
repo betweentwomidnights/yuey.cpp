@@ -10,6 +10,11 @@ all model computation, and `yue2-train-run` coordinates manifests, provenance
 and processes. Training needs no Python. The optional PyTorch encoder remains
 a developer-only numerical oracle.
 
+By default a style trains on top of the frozen instrumental companion
+(`yue2-instrumental-cot-full-v1.0-F16-LoRA.gguf`) and renders only instrumental
+requests. A run can instead train without it; see
+[instrumental companion](#instrumental-companion).
+
 ## Setup
 
 Build the normal tools, or unpack a standalone Windows package, which carries
@@ -140,6 +145,36 @@ score dropout are not product controls.
 memory on this laptop and was much slower. Faster cache preparation does not
 change that training limit.
 
+## Instrumental companion
+
+The base model tends to sing when it was not asked to. The instrumental
+companion exists to stop that, so by default every run trains on top of it:
+the AR fit stacks it as a fixed adapter (`--fixed-lora`), NAR conditioning
+prefills through it before the selected AR, and its SHA-256 is part of the AR,
+teacher-cache, conditioning and NAR run identities.
+
+`"companion": "none"` (in the web UI, **Instrumental companion · None**) is
+chosen when a run is created and trains the style against the bare base. The AR
+fit fixes no adapter, conditioning uses the selected AR alone, and each
+identity records `companion_sha256: null`. The runtime's companion need not be
+installed for such a run. `"companion": "instrumental"` is the default and is
+the same as leaving the key out. Run settings record only `"none"`, so every
+earlier run keeps its settings and hashes, and a run cannot switch after
+creation.
+
+Data preparation is the same for both choices. Every window is still captioned
+`"<trigger>. Instrumental music. <style>."` and its score and prefix are still
+built with `--instrumental`, so the trained prefix is exactly what an
+`instrumental: true` request sends. That keeps the two kinds of style directly
+comparable on one dataset. A dataset with vocals and lyrics needs a lyrics-aware
+preparation that does not exist yet.
+
+How the style was trained decides how it renders (see
+[server](server.md#trained-styles)): a companion style takes only instrumental
+requests, with the companion stacked first; a style without one takes ordinary
+requests, lyrics included. Whether the bare-base style stops singing by itself
+depends on the dataset and is not guaranteed.
+
 ## Run ownership, stopping and publication
 
 Run IDs/names are unique. Requests and resolved configuration remain immutable;
@@ -164,8 +199,17 @@ After both stages, review the separate metrics and audition checkpoints. Publish
 explicitly when satisfied. Publication verifies that all combined expert tensors
 match the selected source checkpoints, retains DoRA normalization metadata, and
 writes `<run-id>-F32-LoRA.gguf` plus `.training.json`. The sidecar records source
-hashes, base compatibility, required companion order/strength, trigger and real
-training captions. The inference dropdown uses the display name and its caption
+hashes, base compatibility, the companion, trigger and real training captions.
+Two of its fields describe how the style renders, and `/loras` returns the
+sidecar unchanged under `training`:
+
+| Field | Shape | Meaning |
+| --- | --- | --- |
+| `instrumental` | bool | The windows were prepared as instrumental music. `true` for every current recipe, with or without a companion. |
+| `companion` | object or `null` | `{name, path, sha256, strength: 1, order: "before-style"}`: the frozen adapter a renderer must stack before the style, which also restricts the style to instrumental requests. `null` for a style trained without one. The key is always written. |
+
+A client deciding whether to lock its instrumental toggle should key on
+`companion` being non-null, not on `instrumental`. The inference dropdown uses the display name and its caption
 button draws from that pool; old named choices/preferences are preserved.
 
 The API is local, like the inference server. Do not expose it to untrusted

@@ -78,6 +78,16 @@ inline bool identifier(const std::string &s) {
     return !s.empty() && s.size() <= 64 && s != "." && s != ".." &&
         s.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") == std::string::npos;
 }
+// Whether a registered style renders only on top of its frozen instrumental
+// companion, and so only for instrumental requests. Sidecars written before
+// the companion became optional always name one; a style trained with
+// "companion":"none" records null there and renders like any other adapter.
+// A trained-style sidecar without the key is treated as needing one.
+inline bool requires_companion(const json::Value &metadata) {
+    if(json::string(metadata,"format")!="yue2-trained-style-v1") return false;
+    const auto *companion=metadata.find("companion");
+    return !companion || companion->type!=json::Type::null;
+}
 inline fs::path catalog_companion(const json::Value &metadata, const fs::path &models, const fs::path &adapters) {
     const auto *companion=metadata.find("companion");
     if(!companion) throw std::invalid_argument("trained style has no companion metadata");
@@ -204,7 +214,10 @@ public:
                 if(key!="id" && key!="dataset" && key!="name" && key!="trigger" && key!="window_seconds" &&
                    key!="ar_steps" && key!="nar_steps" && key!="rank" && key!="family" && key!="ar_lr" &&
                    key!="nar_lr" && key!="kl_weight" && key!="seed" && key!="eval_every" && key!="evaluation_scope" && key!="keep_caches" &&
-                   key!="teacher_storage" && key!="conditioning_storage") throw std::invalid_argument("Unknown training setting: "+key);
+                   key!="teacher_storage" && key!="conditioning_storage" && key!="companion") throw std::invalid_argument("Unknown training setting: "+key);
+            if(const auto *companion=body.find("companion"); companion &&
+               (companion->type!=json::Type::string || (companion->text!="instrumental" && companion->text!="none")))
+                throw std::invalid_argument("companion must be instrumental or none");
             if(active_locked() || !reserve()) return error_response(409,"The device is in use","training");
             p=root_/id; fs::create_directory(p);
             // Pin defaults for new jobs; existing immutable requests keep their
