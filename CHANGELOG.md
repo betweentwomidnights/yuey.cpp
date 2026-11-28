@@ -2,6 +2,22 @@
 
 ## v0.3.5
 
+**`yue2-lora-convert` imports a LoRA trained somewhere else.** the only
+converter for a YuE2 LoRA from Hugging Face was `tools/convert_yue2_lora.py`,
+which needs Python and torch and isn't in the packages, so a supervisor such as
+gary4local had no way to import one. the new native tool ships in the Windows,
+Linux and macOS packages. it reads PEFT-style safetensors (F32, F16 or BF16),
+one file covering both experts or a pair given as `--ar` and `--nar`, and
+writes one `ID-F32-LoRA.gguf` with a `.training.json` sidecar in a new format,
+`yue2-imported-style-v1`, so `/loras` lists it beside trained styles. a pair
+with different ranks becomes one file: each factor is zero-padded to the
+largest rank, which leaves its product unchanged, and each source's
+`alpha / rank` and `--ar-strength`/`--nar-strength` are folded in. the
+request's strength then scales the whole style. configs may use PEFT's
+`r`/`lora_alpha` or plain `rank`/`alpha`. an import's `companion` is always
+`null`, so it renders like any adapter, lyrics allowed. see
+[imported styles](docs/server.md#imported-styles).
+
 **a style can train without the instrumental companion.** every trained style
 used to learn on top of the frozen instrumental adapter
 (`yue2-instrumental-cot-full`), so it only rendered instrumental requests,
