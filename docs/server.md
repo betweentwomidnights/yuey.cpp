@@ -400,10 +400,14 @@ sidecar's `companion` field, not from the format alone:
   `companion` key is treated the same way.
 - **`companion` is `null`** (trained with `"companion": "none"`): the style takes
   ordinary requests. Lyrics are allowed, including the literal `[Instrumental]`,
-  and `instrumental` may be false or true. With `instrumental: true`, the
-  configured instrumental adapter is stacked as for any instrumental request,
-  so the companion plans and also renders beneath a style that was not trained
-  on it. That composition is untested; listen before relying on it.
+  and `instrumental` may be false or true. An instrumental request renders the
+  way the style was trained: full symbolic planning, and the configured
+  instrumental adapter is *not* stacked automatically. A DoRA style (the
+  default AR family) records the empty adapter stack its norms were taken
+  against, so the engine cannot load the companion beneath it, and
+  `use_instrumental_adapter: true` is refused at submit. A LoRA-family style
+  may still ask for it with `use_instrumental_adapter: true`; that composition
+  is untested.
 
 The sidecar's `instrumental` field only says the training windows were
 prepared as instrumental music, and is `true` for both kinds. A client that

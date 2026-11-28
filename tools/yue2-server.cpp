@@ -1285,11 +1285,16 @@ private:
         // styles live in a separate adapter folder; it belongs before the
         // style and also supplies common-only planning. A style trained
         // without it (sidecar "companion": null) takes ordinary requests.
+        bool bare_style=false, bare_dora=false;
         for (const auto &style : job.render_loras) {
             fs::path sidecar(style.path); sidecar.replace_extension(".training.json");
             if (!fs::exists(sidecar)) continue;
             const auto metadata=json::parse(yue2::server::training::read(sidecar));
-            if (!yue2::server::training::requires_companion(metadata)) continue;
+            if (!yue2::server::training::requires_companion(metadata)) {
+                bare_style=bare_style || yue2::server::training::trained_without_companion(metadata);
+                bare_dora=bare_dora || yue2::server::training::refuses_companion_stack(metadata);
+                continue;
+            }
             if (!song.lyrics.empty()) throw std::invalid_argument("this trained style requires an instrumental request");
             if (!json::boolean(root,"use_instrumental_adapter",true))
                 throw std::invalid_argument("this trained style requires its frozen instrumental companion");
@@ -1303,6 +1308,17 @@ private:
         }
         if (job.kind == JobKind::continue_audio && !job.render_loras.empty()) {
             throw std::invalid_argument("style render_loras require score continuation, not real-audio continuation");
+        }
+        // A style trained without the companion renders an instrumental
+        // request as it was trained: full symbolic planning, and no automatic
+        // instrumental adapter. A DoRA style's norms were taken against the
+        // bare base, so the engine refuses to stack the companion beneath it;
+        // say so here rather than when the model loads.
+        if (bare_style && song.instrumental) {
+            if (bare_dora && json::boolean(root,"use_instrumental_adapter",false) && !configuration_.instrumental_loras.empty())
+                throw std::invalid_argument("this trained style was trained without the instrumental companion and cannot be stacked on it; omit use_instrumental_adapter");
+            song.symbolic_mode=yue2::SymbolicMode::full;
+            if (job.kind==JobKind::cover) job.transcription.melody_only=false;
         }
         if (job.kind == JobKind::continue_audio) {
             if (!json::boolean(root, "use_continuation_adapter", true)) {
@@ -1325,7 +1341,7 @@ private:
             job.continuation_adapter = true;
         }
         if (song.instrumental &&
-            json::boolean(root, "use_instrumental_adapter", configuration_.use_instrumental_adapter) &&
+            json::boolean(root, "use_instrumental_adapter", !bare_style && configuration_.use_instrumental_adapter) &&
             !configuration_.instrumental_loras.empty()) {
             // The instrumental AR adapters are trained for score-first COT and
             // chord-annotated full SheetSage2 plans. Keep this policy in the

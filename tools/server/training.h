@@ -88,6 +88,17 @@ inline bool requires_companion(const json::Value &metadata) {
     const auto *companion=metadata.find("companion");
     return !companion || companion->type!=json::Type::null;
 }
+// A registered style trained against the bare base ("companion": null).
+inline bool trained_without_companion(const json::Value &metadata) {
+    return json::string(metadata,"format")=="yue2-trained-style-v1" && !requires_companion(metadata);
+}
+// A bare-base style whose AR expert is DoRA records the empty adapter prefix it
+// was normalized against, so the engine refuses a companion stacked beneath it.
+inline bool refuses_companion_stack(const json::Value &metadata) {
+    if(!trained_without_companion(metadata)) return false;
+    const auto *settings=metadata.find("settings");
+    return !settings || json::string(*settings,"family","dora")=="dora";
+}
 inline fs::path catalog_companion(const json::Value &metadata, const fs::path &models, const fs::path &adapters) {
     const auto *companion=metadata.find("companion");
     if(!companion) throw std::invalid_argument("trained style has no companion metadata");

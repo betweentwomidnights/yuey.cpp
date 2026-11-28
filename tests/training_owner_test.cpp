@@ -49,6 +49,14 @@ int main() {
     assert(training::requires_companion(json::parse(R"({"format":"yue2-trained-style-v1"})")));
     assert(!training::requires_companion(json::parse(R"({"format":"yue2-trained-style-v1","companion":null,"instrumental":true})")));
     assert(!training::requires_companion(json::parse(R"({"format":"other","companion":{"name":"common.gguf"}})")));
+    // A bare-base DoRA style cannot take the companion beneath it; a LoRA one may.
+    const auto bare_dora=json::parse(R"({"format":"yue2-trained-style-v1","companion":null,"settings":{"family":"dora","companion":"none"}})");
+    const auto bare_lora=json::parse(R"({"format":"yue2-trained-style-v1","companion":null,"settings":{"family":"lora","companion":"none"}})");
+    assert(training::trained_without_companion(bare_dora) && training::refuses_companion_stack(bare_dora));
+    assert(training::trained_without_companion(bare_lora) && !training::refuses_companion_stack(bare_lora));
+    const auto stacked=json::parse(R"({"format":"yue2-trained-style-v1","companion":{"name":"common.gguf"},"settings":{"family":"dora"}})");
+    assert(!training::trained_without_companion(stacked) && !training::refuses_companion_stack(stacked));
+    assert(!training::trained_without_companion(json::parse(R"({"format":"other","companion":null})")));
     assert(fs::canonical(root).parent_path()==fs::canonical(fs::temp_directory_path()));
     fs::remove_all(root);
     std::cout<<"Training owner adoption, stop and PID-reuse guards passed\n";
