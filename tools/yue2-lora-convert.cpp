@@ -69,9 +69,9 @@ std::vector<std::string> read_prompts(const fs::path & path) {
     return prompts;
 }
 
-float strength_value(const std::string & text) {
+double strength_value(const std::string & text) {
     std::size_t used = 0;
-    const float value = std::stof(text, &used);
+    const double value = std::stod(text, &used);
     if (used != text.size()) throw std::invalid_argument("strength must be a number: " + text);
     return value;
 }
@@ -81,7 +81,7 @@ float strength_value(const std::string & text) {
 int main(int argc, char ** argv) {
     try {
         yue2::training::LoraImportOptions options;
-        struct Slot { std::string expert; std::string weights, config; float strength = 1.0F; bool given = false; };
+        struct Slot { std::string expert; std::string weights, config; double strength = 1.0; bool given = false; };
         Slot ar{"ar"}, nar{"nar"}, both{"any"};
         auto slot = [&](const std::string & flag, const char * suffix) -> Slot * {
             for (auto * candidate : {&ar, &nar, &both}) {
@@ -119,7 +119,7 @@ int main(int argc, char ** argv) {
         options.output_dir = fs::absolute(from_utf8(output_dir));
         for (const auto * s : {&ar, &nar, &both}) {
             if (!s->given) {
-                if (!s->config.empty() || s->strength != 1.0F)
+                if (!s->config.empty() || s->strength != 1.0)
                     throw std::invalid_argument("a config or strength was given for an adapter that was not");
                 continue;
             }

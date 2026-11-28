@@ -191,7 +191,7 @@ LoadedSource load_source(const LoraImportSource & spec) {
     LoadedSource loaded;
     loaded.spec = &spec;
     if (!(spec.expert == "ar" || spec.expert == "nar" || spec.expert == "any")) fail("expert must be ar, nar or any");
-    if (!std::isfinite(spec.strength) || spec.strength <= 0.0F || spec.strength > 4.0F)
+    if (!std::isfinite(spec.strength) || spec.strength <= 0.0 || spec.strength > 4.0)
         fail("strength must be greater than 0 and at most 4");
     Safetensors file(spec.weights);
     const auto label = file_label(spec.weights);
@@ -243,7 +243,7 @@ LoadedSource load_source(const LoraImportSource & spec) {
     }
     for (const auto & entry : loaded.replacements) {
         if (spec.expert == "ar") fail(label + " was given as the AR adapter but replaces " + entry.first);
-        if (spec.strength != 1.0F)
+        if (spec.strength != 1.0)
             fail(label + " replaces " + entry.first + " outright, so it can only be imported at strength 1");
     }
     if (ranks.size() > 1) fail(label + " mixes LoRA ranks, which is not supported");
@@ -350,7 +350,7 @@ json::Value import_lora(const LoraImportOptions & options) {
         writer.tensor(name, static_cast<int>(ne.size()), ne.data(), std::move(data));
     };
     for (auto & source : sources) {
-        const float scale = source.alpha / static_cast<float>(source.rank ? source.rank : 1) * source.spec->strength;
+        const auto scale = static_cast<float>(source.alpha / (source.rank ? source.rank : 1) * source.spec->strength);
         for (auto & [stem, pair] : source.pairs) {
             if (!seen.insert(stem).second) fail("two of the adapters both adapt " + stem);
             const auto r = pair.a.shape[0], in = pair.a.shape[1], out = pair.b.shape[0];

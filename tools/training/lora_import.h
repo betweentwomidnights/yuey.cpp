@@ -20,7 +20,7 @@ struct LoraImportSource {
     std::string expert = "any";
     // Baked into the factors, so a pair trained to be used at different
     // strengths renders as one style. 1 keeps the adapter as trained.
-    float strength = 1.0F;
+    double strength = 1.0;
 };
 
 struct LoraImportOptions {
