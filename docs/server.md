@@ -384,6 +384,88 @@ When the standard published filenames are present in `--adapters-dir` (the
 models directory by default), the server discovers both official optional
 adapters automatically. Explicit flags or environment variables take priority.
 
+#### Trained styles
+
+A style published by the [trainer](training.md) has a `.training.json` sidecar
+(format `yue2-trained-style-v1`), and `/loras` returns it under `training`. The
+server decides how to render a style passed in `render_loras` from the
+sidecar's `companion` field, not from the format alone:
+
+- **`companion` is an object** (the default recipe): the style was trained on
+  top of the frozen instrumental companion. The request must be instrumental:
+  `lyrics` are refused ("this trained style requires an instrumental request"),
+  as is `use_instrumental_adapter: false`. The server puts the companion first
+  among `loras` at strength 1, forces `instrumental: true` and full symbolic
+  planning, and uses a full score for covers. A sidecar of this format with no
+  `companion` key is treated the same way.
+- **`companion` is `null`** (trained with `"companion": "none"`): the style takes
+  ordinary requests. Lyrics are allowed, including the literal `[Instrumental]`,
+  and `instrumental` may be false or true. An instrumental request renders the
+  way the style was trained: full symbolic planning, and the configured
+  instrumental adapter is *not* stacked automatically. A DoRA style (the
+  default AR family) records the empty adapter stack its norms were taken
+  against, so the engine cannot load the companion beneath it, and
+  `use_instrumental_adapter: true` is refused at submit. A LoRA-family style
+  may still ask for it with `use_instrumental_adapter: true`; that composition
+  is untested.
+
+The sidecar's `instrumental` field only says the training windows were
+prepared as instrumental music, and is `true` for both kinds. A client that
+locks its instrumental toggle for a style should key on `companion` being
+non-null.
+
+#### Imported styles
+
+`yue2-lora-convert` imports a YuE2 LoRA trained somewhere else: PEFT-style
+safetensors, either a pair (one adapter per expert) or one file covering both.
+It writes `ID-F32-LoRA.gguf` into the adapter folder with a `.training.json`
+sidecar in format `yue2-imported-style-v1`, so `/loras` lists it under
+`training` beside the styles trained here, and a client sends its name in
+`render_loras` the same way.
+
+```bash
+yue2-lora-convert --id keygen --name "keygen music" --output-dir models \
+  --ar adapter-ar/lora.safetensors --ar-strength 0.8 \
+  --nar adapter-nar/lora.safetensors --nar-strength 0.5 \
+  --prompt "keygen chiptune, 8-bit demoscene tracker music" --instrumental
+```
+
+- **One file, one strength.** A pair is merged into one adapter. The runtime
+  reads one rank per file, so each factor is padded to the largest rank with
+  zeros, which leaves its product unchanged, and each source's `alpha / rank`
+  and `--*-strength` are folded into its `lora_B`. The merged file declares
+  `alpha == rank`. The request's `strength` then scales the whole style, so
+  strength 1 is the pair at the strengths it was imported with.
+- **Names.** The targets are the ones `tools/convert_yue2_lora.py` accepts:
+  `model.layers.N.(nar_)self_attn.{q,k,v,o}_proj`, `(nar_)mlp.{gate,up,down}_proj`,
+  `lm_head`, `vae2llm`, `llm2vae` and `time_embedder.mlp.{0,2}`, with PEFT's
+  `base_model.model.` prefix or Mothersuperior's `layers.N` accepted. A file
+  given as `--ar` may only adapt the semantic expert, and `--nar` only the
+  acoustic one (`nar_` layers and the VAE projections). Full `vae2llm`/`llm2vae`
+  replacements are copied as they are, so a file with them imports only at
+  strength 1.
+- **Config.** `adapter_config.json` beside the weights is read when present,
+  or the one passed with `--ar-config`, `--nar-config` or `--adapter-config`.
+  PEFT's `r`/`lora_alpha` and the plainer `rank`/`alpha` are both understood;
+  a rank that disagrees with the tensors is refused, and without a config alpha
+  equals rank. DoRA adapters and per-target rank or alpha patterns are refused.
+- **Dtypes.** F32, F16 and BF16 tensors are read; the adapter is written as F32.
+- **The sidecar** records `name`, `id`, `adapter`, its `sha256`, `prompts` (the
+  dice pool, from `--prompt` and `--prompts-file`), `instrumental` (from
+  `--instrumental`), `rank`, optional `base_sha256`, and each source's file,
+  SHA-256, rank, alpha and strength. `companion` is always `null`: an imported
+  style renders like any adapter, lyrics allowed. With `instrumental: true` the
+  configured instrumental adapter stacks as for any request.
+- **Ids.** Letters, digits, `-` and `_`, up to 64. An id whose last segment
+  starts with `v` is refused, because the server would list `keygen-v2` as
+  `keygen`, and `yue2-` ids are reserved for yuey's own adapters. Importing an
+  id again needs `--overwrite`, which never replaces a style trained here or
+  an adapter without an import sidecar.
+
+The command prints the sidecar as JSON. A supervisor that imports adapters
+should record the converter's SHA-256 with each import and convert again when
+the runtime changes, as it does for SA3.
+
 - **`audio_format`**: the container of the returned audio. See
   [Audio on the wire](#audio-on-the-wire).
 

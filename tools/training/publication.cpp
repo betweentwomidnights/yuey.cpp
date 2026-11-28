@@ -1,9 +1,11 @@
 #include "training/publication.h"
 
 #include "training/gguf_file.h"
+#include "training/gguf_writer.h"
 #include "training/preparation.h"
 #include "training/preparation_detail.h"
 #include "training/sha256.h"
+#include "training/workflow.h"
 
 #include <cstring>
 #include <fstream>
@@ -12,77 +14,6 @@
 namespace yue2::training {
 namespace fs = std::filesystem;
 using namespace detail;
-namespace {
-
-// The GGUF gguf-py's GGUFWriter writes: metadata in the order it was added,
-// then tensor infos, each tensor's data padded to 32 bytes.
-class GgufWriter {
-public:
-    explicit GgufWriter(std::string architecture) { string("general.architecture", std::move(architecture)); }
-    void string(const std::string & key, const std::string & value) {
-        begin(key, GGUF_TYPE_STRING);
-        text(metadata_, value);
-    }
-    void u32(const std::string & key, std::uint32_t value) {
-        begin(key, GGUF_TYPE_UINT32);
-        raw(metadata_, &value, 4);
-    }
-    void f32(const std::string & key, float value) {
-        begin(key, GGUF_TYPE_FLOAT32);
-        raw(metadata_, &value, 4);
-    }
-    void tensor(const std::string & name, int dims, const int64_t * ne, std::string data) {
-        tensors_.push_back({name, std::vector<int64_t>(ne, ne + dims), std::move(data)});
-    }
-    void write(const fs::path & path) const {
-        std::string out = "GGUF";
-        const std::uint32_t version = 3;
-        const std::uint64_t tensor_count = tensors_.size(), kv_count = keys_;
-        raw(out, &version, 4);
-        raw(out, &tensor_count, 8);
-        raw(out, &kv_count, 8);
-        out += metadata_;
-        std::uint64_t offset = 0;
-        for (const auto & t : tensors_) {
-            text(out, t.name);
-            const auto dims = static_cast<std::uint32_t>(t.ne.size());
-            raw(out, &dims, 4);
-            for (const auto extent : t.ne) { const auto value = static_cast<std::uint64_t>(extent); raw(out, &value, 8); }
-            const std::uint32_t type = GGML_TYPE_F32;
-            raw(out, &type, 4);
-            raw(out, &offset, 8);
-            offset += padded(t.data.size());
-        }
-        out.append(padded(out.size()) - out.size(), '\0');
-        for (const auto & t : tensors_) {
-            out += t.data;
-            out.append(padded(t.data.size()) - t.data.size(), '\0');
-        }
-        std::ofstream stream(path, std::ios::binary | std::ios::trunc);
-        if (!stream.write(out.data(), static_cast<std::streamsize>(out.size()))) throw std::runtime_error("Cannot write " + python_path(path));
-    }
-
-private:
-    struct Tensor { std::string name; std::vector<int64_t> ne; std::string data; };
-    static std::size_t padded(std::size_t size) { return (size + 31) / 32 * 32; }
-    static void raw(std::string & out, const void * data, std::size_t size) { out.append(static_cast<const char *>(data), size); }
-    static void text(std::string & out, const std::string & value) {
-        const std::uint64_t size = value.size();
-        raw(out, &size, 8);
-        out += value;
-    }
-    void begin(const std::string & key, gguf_type type) {
-        text(metadata_, key);
-        const auto value = static_cast<std::uint32_t>(type);
-        raw(metadata_, &value, 4);
-        ++keys_;
-    }
-    std::string metadata_;
-    std::uint64_t keys_ = 0;
-    std::vector<Tensor> tensors_;
-};
-
-} // namespace
 
 json::Value publish(const fs::path & run_path) {
     const auto run = from_utf8(resolved_path(run_path));
@@ -164,13 +95,22 @@ json::Value publish(const fs::path & run_path) {
         }
     }
     const auto prompts = read_json(run / "data" / text(settings, "family") / "prompts.json");
-    const auto companion = text(member(runtime, "models"), "companion");
+    // "instrumental" says how the windows were prepared: every recipe so far
+    // captions, scores and prefixes them as instrumental music. "companion" is
+    // the frozen adapter a renderer must stack before the style, or null when
+    // the style was trained against the bare base. Only a style with a
+    // companion is restricted to instrumental requests.
+    json::Value companion_record;
+    if (trains_with_companion(settings)) {
+        const auto companion = text(member(runtime, "models"), "companion");
+        companion_record = make({{"name", S(from_utf8(companion).filename().u8string())}, {"path", S(companion)},
+                                 {"sha256", S(digest(from_utf8(companion)))}, {"strength", I(1)}, {"order", S("before-style")}});
+    }
     auto result = make({{"format", S("yue2-trained-style-v1")}, {"name", member(state, "name")}, {"run", P(run)}, {"adapter", P(target)},
         {"sha256", S(digest(temporary))}, {"trigger", member(settings, "trigger")}, {"instrumental", B(true)},
         {"prompts", member(member(prompts, "dice"), "instrumental")}, {"base_sha256", S(base)},
         {"ar_sha256", member(ar_record, "adapter_sha256")}, {"nar_sha256", member(nar_record, "adapter_sha256")},
-        {"companion", make({{"name", S(from_utf8(companion).filename().u8string())}, {"path", S(companion)},
-                            {"sha256", S(digest(from_utf8(companion)))}, {"strength", I(1)}, {"order", S("before-style")}})},
+        {"companion", companion_record},
         {"settings", settings}, {"selection", S("Recording-balanced heldout semantic CE and flow MSE; user publishes after review")}});
     fs::rename(temporary, target);
     save(sidecar, result);

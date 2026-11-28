@@ -1,5 +1,50 @@
 # changelog
 
+## v0.3.5
+
+**`yue2-lora-convert` imports a LoRA trained somewhere else.** the only
+converter for a YuE2 LoRA from Hugging Face was `tools/convert_yue2_lora.py`,
+which needs Python and torch and isn't in the packages, so a supervisor such as
+gary4local had no way to import one. the new native tool ships in the Windows,
+Linux and macOS packages. it reads PEFT-style safetensors (F32, F16 or BF16),
+one file covering both experts or a pair given as `--ar` and `--nar`, and
+writes one `ID-F32-LoRA.gguf` with a `.training.json` sidecar in a new format,
+`yue2-imported-style-v1`, so `/loras` lists it beside trained styles. a pair
+with different ranks becomes one file: each factor is zero-padded to the
+largest rank, which leaves its product unchanged, and each source's
+`alpha / rank` and `--ar-strength`/`--nar-strength` are folded in. the
+request's strength then scales the whole style. configs may use PEFT's
+`r`/`lora_alpha` or plain `rank`/`alpha`. an import's `companion` is always
+`null`, so it renders like any adapter, lyrics allowed. see
+[imported styles](docs/server.md#imported-styles).
+
+**a style can train without the instrumental companion.** every trained style
+used to learn on top of the frozen instrumental adapter
+(`yue2-instrumental-cot-full`), so it only rendered instrumental requests,
+always with that adapter stacked first. a run can now be created with
+`"companion": "none"` (in the trainer, **Instrumental companion · None**). the
+AR fit then fixes no adapter, NAR conditioning prefills through the selected AR
+alone, and the run's identities record `companion_sha256: null`. the default
+is unchanged, and only `"none"` is written to a run's settings, so earlier runs
+keep their settings and hashes. data preparation is the same for both:
+instrumental captions, scores and prefixes, so the two compare directly on one
+dataset.
+
+a published style's sidecar now writes `"companion": null` for such a style;
+`"instrumental"` still says how its windows were prepared, and is `true` for
+both kinds. clients that lock an instrumental control should key on
+`companion` being non-null, not on `instrumental`.
+
+**`yue2-server` gates trained styles on their companion.** a style with one
+behaves exactly as before. a style without one takes ordinary requests,
+lyrics included (`[Instrumental]` too). its instrumental requests render the
+way it was trained: full symbolic planning and no automatic instrumental
+adapter. a DoRA style's norms were taken against the bare base, so the engine
+can't stack the companion beneath it; an explicit
+`use_instrumental_adapter: true` with one is refused at submit with a clear
+message. a LoRA-family style without a companion may still ask for the stack,
+which is untested.
+
 ## v0.3.4
 
 **Windows tools read and write non-ASCII paths.** the tools took a narrow

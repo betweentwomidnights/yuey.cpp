@@ -52,7 +52,7 @@ const std::vector<std::string> teacher_storage{"cache", "online"};
 const std::vector<std::string> conditioning_storage{"cache", "rolling", "resident"};
 const std::vector<std::string> request_settings{
     "id", "dataset", "name", "trigger", "window_seconds", "ar_steps", "nar_steps", "rank", "family", "ar_lr", "nar_lr",
-    "kl_weight", "seed", "eval_every", "evaluation_scope", "keep_caches", "teacher_storage", "conditioning_storage"};
+    "kl_weight", "seed", "eval_every", "evaluation_scope", "keep_caches", "teacher_storage", "conditioning_storage", "companion"};
 
 std::string utf8(const fs::path & path) { return path.u8string(); }
 
@@ -231,7 +231,22 @@ json::Value settings(const json::Value & request) {
         else o["teacher_online"] = json::from_bool(true);
         o["conditioning_storage"] = json::from_string(conditioning);
     }
+    // The frozen instrumental companion is on by default. Only "none" is
+    // recorded, so default runs keep the settings (and hashes) they had.
+    if (has(request, "companion")) {
+        const auto companion = text_of(request, "companion", "");
+        if (companion != "instrumental" && companion != "none") throw std::invalid_argument("companion must be instrumental or none");
+        if (companion == "none") o["companion"] = json::from_string("none");
+    }
     return options;
+}
+
+bool trains_with_companion(const json::Value & options) { return text_of(options, "companion", "instrumental") != "none"; }
+
+json::Value run_models(const json::Value & models, const json::Value & options) {
+    auto output = models;
+    if (!trains_with_companion(options)) output.object.erase("companion");
+    return output;
 }
 
 std::vector<json::Value> eligible_rows(const json::Value & dataset) {
@@ -420,8 +435,9 @@ json::Value review(const fs::path & run) {
     const auto eligible = eligible_rows(data);
     const auto * models = runtime.find("models");
     if (!models) throw std::invalid_argument("Training runtime has no models");
-    const fs::path base = fs::u8path(text_of(*models, "base")), companion = fs::u8path(text_of(*models, "companion"));
-    const auto weights = fs::file_size(base) + fs::file_size(companion);
+    const fs::path base = fs::u8path(text_of(*models, "base"));
+    auto weights = fs::file_size(base);
+    if (trains_with_companion(options)) weights += fs::file_size(fs::u8path(text_of(*models, "companion")));
     auto estimate = ar_resource_estimate(eligible, options, text_of(runtime, "device", "cuda"), weights);
     // The teacher cache is released before NAR conditioning is written.
     const auto conditioning = conditioning_bytes(eligible, text_of(options, "conditioning_storage", "cache"),

@@ -211,6 +211,8 @@ void select_nar(const fs::path & out, const std::vector<json::Value> & rows);
 json::Value teacher_identity(const json::Value & run_identity, const std::string & device, long long ar_slots, const json::Value & frames,
                              const std::string & precision);
 void verify_teacher_cache(const fs::path & folder, const std::string & identity_sha256, const std::vector<json::Value> & train_rows);
+// The trainer's teacher-cache flags; the companion hash only when the run has one.
+std::vector<std::string> teacher_args(const fs::path & folder, const std::string & identity_sha256, const json::Value & identity);
 std::string prepare_teacher_cache(const fs::path & folder, std::vector<std::string> command, const fs::path & cwd, const fs::path & out,
                                   const std::string & family, const json::Value & resolved, const std::vector<json::Value> & train_rows,
                                   const fs::path & stop_file);

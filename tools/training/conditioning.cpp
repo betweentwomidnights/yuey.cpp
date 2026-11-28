@@ -96,7 +96,7 @@ bool finite_payload(const std::string & bytes, bool half) {
 
 // prepare_nar_dataset.verify_cache(): native output provenance and its inputs.
 void verify_cache(const fs::path & cache, const std::string & key, const json::Value & row, const json::Value & target,
-                  const fs::path & base, const fs::path & common, const fs::path & adapter, const std::string & kv_type) {
+                  const fs::path & base, const std::optional<fs::path> & common, const fs::path & adapter, const std::string & kv_type) {
     const GgufFile file(cache);
     const auto field = [&](const char * name) {
         auto value = file.field(name);
@@ -107,7 +107,7 @@ void verify_cache(const fs::path & cache, const std::string & key, const json::V
         throw std::invalid_argument("Frozen NAR cache identity differs");
     }
     if (resolved_path(from_utf8(field("yue2.training.model").text)) != resolved_path(base)) throw std::invalid_argument("Cache base differs");
-    const auto expected = resolved_path(common) + "=1.000000\n" + resolved_path(adapter) + "=1.000000\n";
+    const auto expected = (common ? resolved_path(*common) + "=1.000000\n" : std::string()) + resolved_path(adapter) + "=1.000000\n";
     if (field("yue2.training.conditioning_adapters").text != expected || !field("yue2.training.fixed_adapters").text.empty()) {
         throw std::invalid_argument("Cache frozen adapters differ");
     }
@@ -133,13 +133,15 @@ void verify_cache(const fs::path & cache, const std::string & key, const json::V
     }
 }
 
+// The frozen conditioning stack: the companion when the run has one, then the AR.
 std::vector<std::string> batch_command(const std::string & binary, const std::string & plan, const std::string & base,
-                                       const std::string & common, const std::string & adapter, const std::string & device,
+                                       const std::optional<std::string> & common, const std::string & adapter, const std::string & device,
                                        const std::string & threads, const std::string & kv_type, const std::string & batch,
                                        const std::optional<std::string> & stop_file) {
-    std::vector<std::string> command{binary, "--prepare-batch", plan, "--conditioning-only", "--model", base, "--conditioning-lora",
-        common, "--conditioning-lora", adapter, "--device", device, "--threads", threads, "--cache-kv-type", kv_type,
-        "--conditioning-batch", batch};
+    std::vector<std::string> command{binary, "--prepare-batch", plan, "--conditioning-only", "--model", base};
+    if (common) { command.push_back("--conditioning-lora"); command.push_back(*common); }
+    command.insert(command.end(), {"--conditioning-lora", adapter, "--device", device, "--threads", threads, "--cache-kv-type", kv_type,
+        "--conditioning-batch", batch});
     if (stop_file) { command.push_back("--stop-file"); command.push_back(*stop_file); }
     return command;
 }
@@ -339,7 +341,9 @@ void prepare_conditioning(const ConditioningOptions & o) {
     fs::create_directories(o.out);
     const auto & models = member(config, "models");
     const auto base = from_utf8(resolved_path(from_utf8(text(models, "base"))));
-    const auto common = from_utf8(resolved_path(from_utf8(text(models, "companion"))));
+    // Absent when the run trains without the instrumental companion.
+    const std::optional<fs::path> common = models.find("companion")
+        ? std::optional<fs::path>(from_utf8(resolved_path(from_utf8(text(models, "companion"))))) : std::nullopt;
     const auto adapter = from_utf8(resolved_path(o.ar_adapter));
     const auto binary = from_utf8(resolved_path(o.binary));
     // A run the Python started keeps the digest it recorded for these rules.
@@ -351,7 +355,7 @@ void prepare_conditioning(const ConditioningOptions & o) {
     const auto conditioning_source = recorded_digest(recorded, conditioning_sha256, conditioning_sha256_crlf);
     auto identity = make({{"format", S("yue2-nar-cache-job-v1")}, {"ar_dataset_sha256", S(digest(dataset_path))},
         {"target_index_sha256", S(digest(o.targets))}, {"vae_identity", member(targets, "identity")}, {"base_sha256", S(digest(base))},
-        {"companion_sha256", S(digest(common))}, {"ar_adapter_sha256", S(digest(adapter))}, {"runtime", runtime_identity(binary)},
+        {"companion_sha256", common ? S(digest(*common)) : json::Value{}}, {"ar_adapter_sha256", S(digest(adapter))}, {"runtime", runtime_identity(binary)},
         {"device", S(o.device)}, {"threads", I(o.threads)}, {"tf32", B(false)}, {"conditioning_only", B(true)}, {"kv_type", S(o.kv_type)},
         {"prefill_batch", I(o.batch)}, {"flash_attention", B(false)}, {"preparation_source_sha256", S(conditioning_source)},
         {"prefix_policy", S("Exact AR training prefix and semantic IDs")}, {"replay_policy", S("Real targets only")},
@@ -426,7 +430,8 @@ void prepare_conditioning(const ConditioningOptions & o) {
         const auto plan = o.out / "pending.json";
         save(plan, pending);
         // The native tool runs from the workspace, so every path it reads is absolute.
-        const auto command = batch_command(python_path(binary), resolved_path(plan), python_path(base), python_path(common), python_path(adapter),
+        const auto command = batch_command(python_path(binary), resolved_path(plan), python_path(base),
+            common ? std::optional<std::string>(python_path(*common)) : std::nullopt, python_path(adapter),
             o.device, count_text(o.threads), o.kv_type, count_text(o.batch),
             o.stop_file ? std::optional<std::string>(resolved_path(*o.stop_file)) : std::nullopt);
         const auto start = std::chrono::steady_clock::now();
@@ -524,7 +529,7 @@ void prepare_conditioning(const ConditioningOptions & o) {
 }
 
 long long materialize(const fs::path & manifest, const std::vector<json::Value> & rows, const fs::path & binary_path, const fs::path & base,
-                      const fs::path & common, const fs::path & adapter, const std::optional<fs::path> & stop_file) {
+                      const std::optional<fs::path> & common, const fs::path & adapter, const std::optional<fs::path> & stop_file) {
     const auto identity = member(read_json(manifest), "identity");
     // Conditioning identities record TF32 off; the Python left that to its caller.
     set_environment("GGML_CUDA_TF32", "0");
@@ -561,7 +566,8 @@ long long materialize(const fs::path & manifest, const std::vector<json::Value> 
             throw std::invalid_argument("Regenerated NAR cache differs from its recorded bytes: " + text(row, "cache"));
         }
     };
-    run_batch(batch_command(python_path(binary), python_path(plan), resolved_path(base), resolved_path(common), resolved_path(adapter),
+    run_batch(batch_command(python_path(binary), python_path(plan), resolved_path(base),
+                            common ? std::optional<std::string>(resolved_path(*common)) : std::nullopt, resolved_path(adapter),
                             text(identity, "device"), std::to_string(integer(member(identity, "threads"))), text(identity, "kv_type"),
                             std::to_string(integer(member(identity, "prefill_batch"))),
                             stop_file ? std::optional<std::string>(resolved_path(*stop_file)) : std::nullopt),

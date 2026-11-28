@@ -317,8 +317,15 @@ void verify_teacher_cache(const fs::path & folder, const std::string & identity_
 }
 
 std::vector<std::string> teacher_args(const fs::path & folder, const std::string & identity_sha256, const json::Value & identity) {
-    return {"--teacher-cache", python_path(folder), "--teacher-identity", identity_sha256, "--teacher-base-sha256", text(identity, "base_sha256"),
-            "--teacher-companion-sha256", text(identity, "companion_sha256")};
+    std::vector<std::string> arguments{"--teacher-cache", python_path(folder), "--teacher-identity", identity_sha256,
+                                       "--teacher-base-sha256", text(identity, "base_sha256")};
+    // A run without the companion has no fixed adapters, and the trainer
+    // refuses a companion hash without them.
+    if (member(identity, "companion_sha256").type == json::Type::string) {
+        arguments.push_back("--teacher-companion-sha256");
+        arguments.push_back(text(identity, "companion_sha256"));
+    }
+    return arguments;
 }
 
 class Stopped : public std::exception {
@@ -476,10 +483,13 @@ void fit_ar(const FitOptions & o) {
     const auto & training = member(config, "training");
     const auto binary = from_utf8(text(config, "training_binary"));
     const auto & models = member(config, "models");
-    const auto model = from_utf8(text(models, "base")), companion = from_utf8(text(models, "companion"));
-    const auto hashes = sha256_files({dataset, model, companion});
+    // The job names the frozen instrumental companion unless the run trains
+    // without it; then no adapter is fixed and the identity says so (null).
+    const auto model = from_utf8(text(models, "base"));
+    const std::optional<fs::path> companion = models.find("companion") ? std::optional<fs::path>(from_utf8(text(models, "companion"))) : std::nullopt;
+    const auto hashes = companion ? sha256_files({dataset, model, *companion}) : sha256_files({dataset, model});
     const auto identity = make({{"format", S("yue2-ar-run-v1")}, {"family", S(o.family)}, {"training", training},
-        {"dataset_sha256", S(hashes[0])}, {"base_sha256", S(hashes[1])}, {"companion_sha256", S(hashes[2])},
+        {"dataset_sha256", S(hashes[0])}, {"base_sha256", S(hashes[1])}, {"companion_sha256", companion ? S(hashes[2]) : json::Value{}},
         {"runtime", runtime_identity(binary)}});
     const auto identity_path = out / "identity.json";
     if (fs::exists(identity_path)) {
@@ -494,11 +504,12 @@ void fit_ar(const FitOptions & o) {
     const long long frames = integer(member(data, "frames"));
     const auto target_steps = static_cast<long long>(std::ceil(number(member(training, "token_budget")) / static_cast<double>(frames)));
     const auto device = get(config, "device", S("cuda")).text;
-    std::vector<std::string> cmd{python_path(binary), "--model", python_path(model), "--fixed-lora", python_path(companion), "--dataset",
-        python_path(dataset), "--group-samples", "--shuffle-samples", "--max-prefix", py_str(prefix_slots), "--device", device,
+    std::vector<std::string> cmd{python_path(binary), "--model", python_path(model)};
+    if (companion) { cmd.push_back("--fixed-lora"); cmd.push_back(python_path(*companion)); }
+    cmd.insert(cmd.end(), {"--dataset", python_path(dataset), "--group-samples", "--shuffle-samples", "--max-prefix", py_str(prefix_slots), "--device", device,
         "--rank", py_str(member(training, "rank")), "--lr", py_str(member(training, "learning_rate")),
         "--kl-weight", py_str(member(training, "kl_weight")), "--weight-decay", py_str(member(training, "weight_decay")),
-        "--clip", py_str(member(training, "clip")), "--seed", py_str(get(training, "seed", I(831001))), "--identity", run_hash};
+        "--clip", py_str(member(training, "clip")), "--seed", py_str(get(training, "seed", I(831001))), "--identity", run_hash});
     if (o.family == "dora") cmd.push_back("--dora");
     const bool fitting = o.phase == "fit";
     const bool kl = number(member(training, "kl_weight")) > 0;
@@ -706,9 +717,14 @@ void fit_nar(const FitOptions & o) {
     if (number(get(training, "weight_decay", F(.01))) != .01 || number(get(training, "clip", I(1))) != 1) {
         throw std::invalid_argument("This native CLI pins NAR weight decay .01 and clipping 1");
     }
-    const auto model_hashes = sha256_files({from_utf8(text(models, "base")), from_utf8(text(models, "companion")), from_utf8(text(models, "ar"))});
+    // Conditioned on the companion and the selected AR, or on the AR alone
+    // for a run without the companion (its identity records null).
+    const std::optional<fs::path> companion = models.find("companion") ? std::optional<fs::path>(from_utf8(text(models, "companion"))) : std::nullopt;
+    const auto model_hashes = companion
+        ? sha256_files({from_utf8(text(models, "base")), *companion, from_utf8(text(models, "ar"))})
+        : sha256_files({from_utf8(text(models, "base")), from_utf8(text(models, "ar"))});
     const auto identity = make({{"format", S("yue2-nar-run-v1")}, {"training", training}, {"dataset_sha256", S(digest(manifest))},
-        {"models", make({{"base", S(model_hashes[0])}, {"companion", S(model_hashes[1])}, {"ar", S(model_hashes[2])}})},
+        {"models", make({{"base", S(model_hashes[0])}, {"companion", companion ? S(model_hashes[1]) : json::Value{}}, {"ar", S(model_hashes.back())}})},
         {"runtime", runtime_identity(binary)}, {"device", get(config, "device", S("cuda"))}, {"threads", get(config, "threads", I(6))}});
     for (const auto & [key, field] : std::vector<std::pair<std::string, std::string>>{{"base", "base_sha256"}, {"companion", "companion_sha256"}, {"ar", "ar_adapter_sha256"}}) {
         if (const auto * value = cache_identity.find(field); value && !python_equal(*value, member(member(identity, "models"), key.c_str()))) {
@@ -720,17 +736,18 @@ void fit_nar(const FitOptions & o) {
     save(identity_path, identity);
     if (o.phase == "select") { select_nar(out, rows); return; }
     const auto run_hash = sha256_hex(json::python_dumps_sorted(identity));
-    std::vector<std::string> command{python_path(binary), "--model", text(models, "base"), "--conditioning-lora", text(models, "companion"),
-        "--conditioning-lora", text(models, "ar"), "--dataset", python_path(manifest), "--stream-samples", "--shuffle-samples", "--group-samples",
+    std::vector<std::string> command{python_path(binary), "--model", text(models, "base")};
+    if (companion) { command.push_back("--conditioning-lora"); command.push_back(text(models, "companion")); }
+    command.insert(command.end(), {"--conditioning-lora", text(models, "ar"), "--dataset", python_path(manifest), "--stream-samples", "--shuffle-samples", "--group-samples",
         "--f32-projections", "--noise-schedule", py_str(get(training, "noise_schedule", S("uniform"))), "--rank", py_str(member(training, "rank")),
         "--lr", py_str(member(training, "learning_rate")), "--seed", py_str(get(training, "seed", I(831001))), "--identity", run_hash,
-        "--device", py_str(get(config, "device", S("cuda"))), "--threads", py_str(get(config, "threads", I(6)))};
+        "--device", py_str(get(config, "device", S("cuda"))), "--threads", py_str(get(config, "threads", I(6)))});
     if (storage == "resident") command.push_back("--resident-conditioning");
     if (storage == "rolling") command.push_back("--rolling-caches");
     const auto train_rows = with_split(rows, "train");
     const auto stop_file = out / "stop.request";
     const auto regenerate = [&](const std::vector<json::Value> & needed) {
-        return materialize(manifest, needed, binary, from_utf8(text(models, "base")), from_utf8(text(models, "companion")),
+        return materialize(manifest, needed, binary, from_utf8(text(models, "base")), companion,
                            from_utf8(text(models, "ar")), stop_file);
     };
     if (o.phase == "probe" && storage != "cache") {

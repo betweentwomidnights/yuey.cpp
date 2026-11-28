@@ -124,7 +124,9 @@ public:
 
     void prepare() {
         const auto & o = options_;
-        const auto & models = member(runtime_, "models");
+        // A run without the companion never names it to a stage, so neither
+        // its file nor its hash enters the run's identity.
+        const auto models = run_models(member(runtime_, "models"), o);
         const auto binary = from_utf8(resolved_path(from_utf8(text(runtime_, "bin"))));
         for (const char * name : {"yue2-ar-train", "yue2-train", "yue2-score", "yue2-transcribe", "yue2-semantic-tokenize"}) {
             if (!fs::is_regular_file(binary / suffix(name))) throw std::invalid_argument(std::string("Training tool missing: ") + name);
@@ -132,6 +134,7 @@ public:
         const auto vae_binary = runtime_.find("vae_binary") ? from_utf8(text(runtime_, "vae_binary")) : binary / suffix("yue2-vae-encode");
         if (!fs::is_regular_file(vae_binary)) throw std::invalid_argument("Training tool missing: yue2-vae-encode");
         for (const char * name : {"base", "semantic", "transcriber", "tokenizer", "companion", "vae"}) {
+            if (std::string(name) == "companion" && !trains_with_companion(o)) continue;
             if (!fs::is_regular_file(from_utf8(text(models, name)))) throw std::invalid_argument(std::string("Training model missing: ") + name);
         }
         const auto rows = inventory(from_utf8(text(request_, "dataset")), integer(member(o, "window_seconds")), integer(member(o, "seed")));
@@ -165,7 +168,8 @@ public:
                 "vae-targets-native", run_ / "vae-targets" / "progress.json");
         const auto dataset = read_json(from_utf8(text(cfg, "training_dataset")));
         const auto eligible = eligible_rows(dataset);
-        const auto weights = fs::file_size(from_utf8(text(models, "base"))) + fs::file_size(from_utf8(text(models, "companion")));
+        auto weights = fs::file_size(from_utf8(text(models, "base")));
+        if (trains_with_companion(o)) weights += fs::file_size(from_utf8(text(models, "companion")));
         const auto estimate = ar_resource_estimate(eligible, o, device.text, weights);
         // The teacher cache is released before NAR conditioning is written.
         const auto conditioning = conditioning_bytes(eligible, get(o, "conditioning_storage", S("cache")).text,
@@ -279,10 +283,15 @@ public:
             if (storage == "rolling") training.object["rolling_window_updates"] = I(25);
         }
         const auto & models = member(cfg, "models");
+        // The NAR expert is conditioned on the same frozen AR stack it was fit
+        // on: the companion (when the run has one), then the selected AR.
+        auto nar_models = make({{"base", member(models, "base")}});
+        if (models.find("companion")) nar_models.object["companion"] = member(models, "companion");
+        nar_models.object["ar"] = P(ar);
         const auto nar_cfg = make({{"format", S("yue2-nar-training-v1")}, {"workspace", P(workspace_)}, {"output", P(run_ / "nar-run")},
             {"name", member(state_, "name")}, {"training_dataset", P(nar_data / "dataset.json")}, {"training_binary", P(binary)},
             {"device", get(runtime_, "device", S("cuda"))}, {"threads", get(runtime_, "threads", I(6))}, {"inference_urls", json::array()},
-            {"models", make({{"base", member(models, "base")}, {"companion", member(models, "companion")}, {"ar", P(ar)}})},
+            {"models", nar_models},
             {"training", training}});
         const auto nar_path = run_ / "nar-job.json";
         if (fs::exists(nar_path) && !python_equal(read_json(nar_path), nar_cfg)) throw std::invalid_argument("Frozen AR/NAR run changed");
