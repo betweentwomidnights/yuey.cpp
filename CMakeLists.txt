@@ -125,6 +125,7 @@ if(YUE2_BUILD_TOOLS OR YUE2_BUILD_TESTS)
         tools/training/driver.cpp
         tools/training/files.cpp
         tools/training/fitting.cpp
+        tools/training/lora_import.cpp
         tools/training/preparation.cpp
         tools/training/process.cpp
         tools/training/publication.cpp
@@ -150,6 +151,10 @@ if(YUE2_BUILD_TOOLS)
 
     add_executable(yue2-train-run tools/yue2-train-run.cpp)
     target_link_libraries(yue2-train-run PRIVATE yue2-training-support)
+
+    # Imports LoRAs trained elsewhere (PEFT safetensors) as one listed style.
+    add_executable(yue2-lora-convert tools/yue2-lora-convert.cpp)
+    target_link_libraries(yue2-lora-convert PRIVATE yue2-training-support)
 
     add_executable(yue2-training-probe tools/yue2-training-probe.cpp)
     target_include_directories(yue2-training-probe PRIVATE src)
@@ -328,6 +333,12 @@ if(YUE2_BUILD_TESTS)
         endif()
     endforeach()
     add_test(NAME yue2-training-native-test COMMAND yue2-training-native-test ${YUE2_TRAINING_NATIVE_TEST_TOOLS})
+
+    add_executable(yue2-lora-import-test tests/lora_import_test.cpp)
+    target_include_directories(yue2-lora-import-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(yue2-lora-import-test PRIVATE yue2-training-support)
+    yue2_enable_test_assertions(yue2-lora-import-test)
+    add_test(NAME yue2-lora-import-test COMMAND yue2-lora-import-test)
 
     add_executable(yue2-training-workflow-test tests/training_workflow_test.cpp)
     target_link_libraries(yue2-training-workflow-test PRIVATE yue2-training-support)

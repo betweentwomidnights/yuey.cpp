@@ -106,7 +106,7 @@ fi
 STAGE="$BUILD_PATH/package/macos"
 rm -rf "$BUILD_PATH/package"
 mkdir -p "$STAGE"
-TOOLS=(yue2-server yue2-generate yue2-transcribe yue2-semantic-tokenize
+TOOLS=(yue2-server yue2-generate yue2-transcribe yue2-semantic-tokenize yue2-lora-convert
        yue2-inspect-generation yue2-quantize yue2-quant-check yue2-quant-eval)
 BINARIES=()
 for tool in "${TOOLS[@]}"; do
