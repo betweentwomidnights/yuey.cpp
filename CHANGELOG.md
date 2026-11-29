@@ -1,5 +1,16 @@
 # changelog
 
+## unreleased
+
+**a recording shorter than the training window no longer stops the run.**
+every recording had to be at least as long as the window, so one short
+track in a dataset failed preparation. a run that trains AR on song starts
+(`lyrics` or `ar_seconds`) now keeps it: it trains AR on its whole length,
+padded like any song shorter than `ar_seconds`, and always in the training
+split, since it has no window to evaluate. any other run skips it and lists it
+in the run's state under `skipped`, with the reason. holdouts come only from
+recordings as long as the window, and a run still needs two of them.
+
 ## v0.3.6
 
 **a stray opening meter no longer refuses a training score.** the
