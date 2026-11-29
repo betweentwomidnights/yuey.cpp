@@ -23,6 +23,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -59,6 +60,22 @@ void f32_products(ggml_cgraph *graph) {
             ggml_mul_mat_set_prec(ggml_graph_node(graph, i), GGML_PREC_F32);
 }
 
+// The first node `backend` can't run, or null. CI's macOS runner is a
+// paravirtual Metal device without simdgroup matrix products, which can't
+// run these F32 products; the trainer runs on Windows and Linux only.
+const ggml_tensor *unsupported(ggml_backend_t backend, ggml_cgraph *graph) {
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        auto *node = ggml_graph_node(graph, i);
+        if (node->op != GGML_OP_NONE && !ggml_backend_supports_op(backend, node))
+            return node;
+    }
+    return nullptr;
+}
+
+void report_skip(ggml_backend_t backend, const ggml_tensor *node) {
+    std::printf("  skipped on %s: it can't run %s\n", ggml_backend_name(backend), ggml_op_desc(node));
+}
+
 struct Data {
     V q, k, v, g;
 };
@@ -81,7 +98,7 @@ struct Result {
     V out, dq, dk, dv;
 };
 
-Result dense(ggml_backend_t backend, const Data &d) {
+std::optional<Result> dense(ggml_backend_t backend, const Data &d) {
     auto *ctx = ggml_init({64 * 1024 * 1024, nullptr, true});
     assert(ctx);
     auto leaf = [&](int64_t a, int64_t b, int64_t c, bool param) {
@@ -107,9 +124,14 @@ Result dense(ggml_backend_t backend, const Data &d) {
         ggml_set_output(grads[i]);
         ggml_build_forward_expand(graph, grads[i]);
     }
+    f32_products(graph);
+    if (const auto *node = unsupported(backend, graph)) {
+        report_skip(backend, node);
+        ggml_free(ctx);
+        return std::nullopt;
+    }
     auto *buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
     assert(buffer);
-    f32_products(graph);
     auto *alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
     assert(ggml_gallocr_alloc_graph(alloc, graph));
     put(q, d.q);
@@ -131,7 +153,7 @@ Result dense(ggml_backend_t backend, const Data &d) {
     return r;
 }
 
-Result chunked(ggml_backend_t backend, const Data &d, uint32_t rows) {
+std::optional<Result> chunked(ggml_backend_t backend, const Data &d, uint32_t rows) {
     auto *ctx = ggml_init({64 * ggml_tensor_overhead(), nullptr, true});
     assert(ctx);
     auto leaf = [&](int64_t a, int64_t b, int64_t c) {
@@ -163,16 +185,25 @@ Result chunked(ggml_backend_t backend, const Data &d, uint32_t rows) {
     // Stale gradients must not leak into the result.
     for (auto *g : {t.dq, t.dk, t.dv})
         put(g, V(ggml_nelements(g), 1e3F));
-    Result r;
+    std::optional<Result> r;
     {
         yue2::detail::AttentionChunks attention(t, rows);
         assert(attention.size() == (N + rows - 1) / rows);
-        // One shared workspace, as the trainer uses it.
-        auto *alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        const ggml_tensor *missing = nullptr;
         for (auto *g : attention.graphs()) {
             f32_products(g);
-            assert(ggml_gallocr_reserve(alloc, g));
+            missing = missing ? missing : unsupported(backend, g);
         }
+        if (missing) {
+            report_skip(backend, missing);
+            ggml_backend_buffer_free(buffer);
+            ggml_free(ctx);
+            return std::nullopt;
+        }
+        // One shared workspace, as the trainer uses it.
+        auto *alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        for (auto *g : attention.graphs())
+            assert(ggml_gallocr_reserve(alloc, g));
         std::map<ggml_cgraph *, bool> placed;
         auto run = [&](ggml_cgraph *g, bool backward) {
             if (!placed[g]) {
@@ -189,7 +220,7 @@ Result chunked(ggml_backend_t backend, const Data &d, uint32_t rows) {
             attention.forward(run);
             attention.backward(run);
         }
-        r = {get(t.out), get(t.dq), get(t.dk), get(t.dv)};
+        r = Result{get(t.out), get(t.dq), get(t.dk), get(t.dv)};
         ggml_gallocr_free(alloc);
     }
     ggml_backend_buffer_free(buffer);
@@ -205,10 +236,16 @@ void attention_blocks(ggml_backend_t backend, const Data &data, const Result &cp
         return std::vector<double>{relative(cpu.out, r.out), relative(cpu.dq, r.dq),
                                    relative(cpu.dk, r.dk), relative(cpu.dv, r.dv)};
     };
-    const auto own = errors(dense(backend, data));
+    const auto reference = dense(backend, data);
+    if (!reference)
+        return;
+    const auto own = errors(*reference);
     std::printf("  dense    : out %.2e dq %.2e dk %.2e dv %.2e\n", own[0], own[1], own[2], own[3]);
     for (uint32_t rows : {1U, 8U, 16U, N}) {
-        const auto e = errors(chunked(backend, data, rows));
+        const auto blocks = chunked(backend, data, rows);
+        if (!blocks)
+            return;
+        const auto e = errors(*blocks);
         std::printf("  rows %4u: out %.2e dq %.2e dk %.2e dv %.2e\n", rows, e[0], e[1], e[2], e[3]);
         for (size_t i = 0; i < e.size(); ++i)
             assert(e[i] < 1e-5 + 2 * own[i]);
@@ -375,7 +412,9 @@ int main(int argc, char **argv) {
     {
         auto *backend = ggml_backend_init_by_name("CPU", nullptr);
         assert(backend);
-        cpu = dense(backend, data);
+        const auto reference = dense(backend, data);
+        assert(reference);
+        cpu = *reference;
         ggml_backend_free(backend);
     }
     for (const auto &name : names) {
