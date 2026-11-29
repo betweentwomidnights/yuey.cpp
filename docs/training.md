@@ -270,6 +270,8 @@ synthetic examples), peak GPU memory of one fitter process and seconds per step:
 | 5,499 | 120 s | 14.71 GiB | 11.08 | 4.18 GiB | 9.79 |
 | 7,999 | 180 s | 25.23 GiB | 20.0 | 4.90 GiB | 17.4 |
 | 9,999 | 240 s, a whole 4-minute song | 36.04 GiB | 29.4 | 5.48 GiB | 25.7 |
+| 14,999 | 400 s | — | — | 7.18 GiB | 53.4 |
+| 19,999 | 560 s | — | — | 8.82 GiB | 94.3 |
 
 Vulkan on an 8 GB RTX 5070 Laptop (process memory, desktop excluded): 4.4 GiB
 at 1,899 (8.0 s/step), 5.1 GiB at 5,499 (34.5 s), 5.9 GiB at 7,999 (57.5 s) and

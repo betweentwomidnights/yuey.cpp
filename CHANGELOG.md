@@ -15,9 +15,9 @@ without one (`symbolic_mode` off, like ai-toolkit's ABC dropout). NAR still
 trains on every window. by default the segment is the first window, which fits
 an 8 GB GPU. `"ar_seconds"` (up to 600) lengthens it, up to the whole song;
 songs shorter than that train whole, padded, with the padding left out of the
-loss. it is VRAM-heavy: the fitter's attention is dense, and measured peaks run
-from 4.6 GiB for a 30-second example to 14.7 GiB at 120 seconds and 36 GiB for
-a whole 4-minute song. a run's review reports `ar_positions` and
+loss. the AR fitter runs attention, logits and its MLP graphs in row blocks, so
+memory grows about linearly: measured peaks run from 3.4 GiB for a 30-second
+example to 5.5 GiB for a whole 4-minute song (36 GiB with dense attention), and padded rows get exactly zero gradient. a run's review reports `ar_positions` and
 `estimated_ar_vram_gib`, and `capabilities` publishes the measured table. the
 AR fitter now holds up to 24576 positions and 15000 frames. recordings without lyrics stay instrumental, so
 one dataset can mix both. when an opening window's score is refused, the song
