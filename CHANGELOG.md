@@ -1,5 +1,54 @@
 # changelog
 
+## unreleased
+
+**a stray opening meter no longer refuses a training score.** the
+transcriber often reports a meter such as 1/8 for the first fraction of a
+second before the real 4/4, 3/4 or 2/4, and the score normalizer refused any
+segment with two meters ("Changing meter needs explicit review"). it also took
+the first meter it saw. it now engraves the meter that covers most of the
+segment and ignores others that cover less than one bar of it in total; a
+longer change is still refused. on the billie dataset this recovers 15 of the 17
+refused 30-second windows. scores that had one meter are unchanged.
+
+**a style can train on recordings with vocals.** a run created with
+`"lyrics": true` (it needs `"companion": "none"`; in the trainer,
+**Lyrics · Train with lyrics sidecars**) reads each recording's lyrics from
+`<stem>.lyrics.txt` beside it, written as a lyrics request sends them, with
+`[Verse]`/`[Chorus]` tags on their own lines. a vocal recording's windows are
+captioned `"<trigger>. <style>."`, keep the score's vocal lane, and carry the
+prefix a lyrics request sends: the style, the full lyrics, then the window's
+score. inference plans and renders a whole song from its full lyrics, so AR
+trains each vocal song from its start, once with the segment's score and once
+without one (`symbolic_mode` off, like ai-toolkit's ABC dropout). NAR still
+trains on every window. by default the segment is the first window, which fits
+an 8 GB GPU. `"ar_seconds"` (up to 600) lengthens it, up to the whole song,
+in lyrics runs and instrumental runs alike (an instrumental segment trains only
+with its score, as an instrumental request needs one, and falls back to its
+windows when that score is refused);
+songs shorter than that train whole, padded, with the padding left out of the
+loss. the AR fitter runs attention, logits and its MLP graphs in row blocks, so
+memory grows about linearly: measured peaks run from 3.4 GiB for a 30-second
+example to 5.5 GiB for a whole 4-minute song (36 GiB with dense attention), and padded rows get exactly zero gradient. a run's review reports `ar_positions` and
+`estimated_ar_vram_gib`, and `capabilities` publishes the measured table. the
+AR fitter now holds up to 24576 positions and 15000 frames. recordings without lyrics stay instrumental, so
+one dataset can mix both. when an opening window's score is refused, the song
+still trains AR on the score-free example, whose `score_error` says why; its
+usable windows still train NAR. the published sidecar says `instrumental: false`, and its prompts add
+the vocal captions. `capabilities` lists `lyrics` in `request_settings` and
+describes it under `lyrics`, so a supervisor such as gary4local can detect it.
+nothing changes for a run without the setting: only `true` is recorded, and
+lyrics sidecars are otherwise ignored. see
+[lyrics](docs/training.md#lyrics).
+
+**trained captions drop "Instrumental music."** every instrumental training
+window was captioned `"<trigger>. Instrumental music. <style>."`. the phrase
+made no audible difference, and the `--instrumental` score and prefix already
+mark the window as instrumental, so it is now captioned `"<trigger>. <style>."`,
+like a vocal window. a published style's dice prompts lose the phrase too,
+since they are its training captions. windows a run prepared before this
+change keep their captions, so a run resumed across it can hold both forms.
+
 ## v0.3.5
 
 **`yue2-lora-convert` imports a LoRA trained somewhere else.** the only

@@ -35,6 +35,28 @@ std::string recorded_digest(const std::optional<std::string> & recorded, const c
 void prepare_semantic(const std::filesystem::path & config);
 void prepare_scores(const std::filesystem::path & config);
 
+// The most positions (prefix plus frames) one AR example may hold: the
+// generation context. Dense attention needs far more memory than that implies
+// on most GPUs; see docs/training.md#lyrics.
+constexpr long long max_ar_positions = 24576;
+
+// A lyrics run's AR manifest (data/ar-dataset.json) from its prepared rows:
+// a vocal recording's opening segment (its first window, or its first
+// ar_seconds when longer) appears twice, with its score (score_conditioning
+// "full") and without (the noscore prefix, "none"); instrumental rows pass
+// through. A refused score or an over-long scored example keeps only the
+// score-free one (score_error says why); a recording with neither is listed in
+// excluded_recordings. "frames" is the longest example, which the fitter pads
+// shorter ones to. A split left with no AR example is refused.
+// The rows a song-start AR manifest is built from: a recording with an opening
+// segment (ar_seconds past the window) trains on it instead of its windows,
+// except an instrumental recording whose segment had no usable score, which
+// keeps its windows. A vocal segment always counts: it also trains score-free.
+server::json::Value song_start_examples(const server::json::Value & windows, const server::json::Value & openings);
+
+server::json::Value song_start_dataset(const server::json::Value & rows, const server::json::Value & ar_seconds,
+                                       const server::json::Value & tools);
+
 struct TargetOptions {
     std::filesystem::path dataset, vae, binary, out;
     std::string device = "cuda";

@@ -45,16 +45,33 @@ long long conditioning_bytes(const std::vector<json::Value> & eligible, const st
 // of the remaining teacher and conditioning bytes, plus checkpoints for the
 // experts still to fit.
 double remaining_disk_bytes(const std::vector<json::Value> & eligible, const json::Value & options, bool ar_done,
-                            long long teacher_present, bool conditioning_complete, long long conditioning_present);
+                            long long teacher_present, bool conditioning_complete, long long conditioning_present,
+                            const std::vector<json::Value> * ar = nullptr);
 
 // Base weights the NAR fitter and the conditioning-only AR model load.
 struct ExpertBytes { std::uint64_t nar = 0, ar = 0; };
 ExpertBytes expert_bytes(const std::filesystem::path & base);
-json::Value storage_options(const std::vector<json::Value> & eligible, const json::Value & options, const ExpertBytes & experts);
+// The teacher estimates use the AR rows when given: a lyrics run's AR trains
+// on song starts, while NAR conditioning keeps every window.
+json::Value storage_options(const std::vector<json::Value> & eligible, const json::Value & options, const ExpertBytes & experts,
+                            const std::vector<json::Value> * ar = nullptr);
+
+// Whether a run prepares vocal recordings with their lyrics ("lyrics": true,
+// which requires "companion": "none"). Recorded only when true.
+bool trains_lyrics(const json::Value & options);
+
+// A recording's lyrics sidecar: song.wav -> song.lyrics.txt.
+std::filesystem::path lyrics_sidecar(const std::filesystem::path & audio);
 
 // Recordings with TXT captions in a dataset folder, hashed and split into
-// train and recording-level validation holdouts.
-json::Value inventory(const std::filesystem::path & folder, long long window_seconds, long long seed);
+// train and recording-level validation holdouts. With lyrics, a recording
+// whose lyrics sidecar holds text also records it (lyrics, lyrics_path,
+// lyrics_sha256); the rest are instrumental and their rows are unchanged.
+json::Value inventory(const std::filesystem::path & folder, long long window_seconds, long long seed, bool lyrics = false);
+
+// The AR rows of a prepared run: data/ar-dataset.json for a lyrics run,
+// otherwise the same eligible rows as data/dataset.json.
+std::vector<json::Value> ar_eligible_rows(const std::filesystem::path & data_folder, const std::vector<json::Value> & eligible);
 
 // What preparation records for dataset review, from a prepared run folder
 // (request.json, runtime.json, data/dataset.json). Free disk is left out.

@@ -1,5 +1,6 @@
 #include "yue2/ar_training.h"
 #include "ggml-alloc.h"
+#include "attention_chunks.h"
 #include "gguf_model.h"
 #include "lora.h"
 #include "dora.h"
@@ -11,6 +12,7 @@
 #include <future>
 #include <limits>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <type_traits>
 
@@ -23,8 +25,8 @@ using Clock = std::chrono::steady_clock;
 double since(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
 }
-Context context(bool gradients = false) {
-    auto bytes = C * ggml_tensor_overhead() + 2 * ggml_graph_overhead_custom(C, gradients);
+Context context(bool gradients = false, size_t size = C) {
+    auto bytes = size * ggml_tensor_overhead() + 2 * ggml_graph_overhead_custom(size, gradients);
     Context result(ggml_init({bytes, nullptr, true}), ggml_free);
     if (!result)
         throw std::runtime_error("training graph context allocation failed");
@@ -70,6 +72,21 @@ struct Graphs {
     ggml_cgraph *forward = nullptr, *backward = nullptr;
     ggml_tensor *loss = nullptr, *task_loss = nullptr, *kl_loss = nullptr;
 };
+// One layer split around its attention, which AttentionChunks runs between
+// them: projections writes q/k/v, output reads the attention output.
+struct LayerGraphs {
+    std::vector<Context> contexts;
+    ggml_cgraph *projections = nullptr, *projections_teacher = nullptr, *projections_back = nullptr;
+
+    std::vector<ggml_cgraph *> output, output_teacher, output_back; // by row block
+};
+// Rows [first, first + rows) of the semantic logits and their loss.
+struct LogitGraph {
+    Context ctx{nullptr, ggml_free};
+    ggml_cgraph *graph = nullptr;
+    ggml_tensor *task = nullptr, *teacher = nullptr;
+    uint32_t first = 0, rows = 0;
+};
 struct Parameter {
     std::string name;
     ggml_tensor *tensor = nullptr;
@@ -103,7 +120,11 @@ class ArTrainer::Impl {
                                            ar_weight, options.dequantize_base)),
           fixed(model, options.fixed_adapters) {
         try {
-            if (frames < 1 || frames > 2048 || ar < 1 || n > 4096 || options.rank < 1 ||
+            // Up to ten minutes of frames within the generation context. Dense
+            // attention memory grows with n squared: a whole song needs tens of
+            // GiB (docs/training.md#lyrics). Row blocks (the default) keep it
+            // near linear; the caller still chooses the length.
+            if (frames < 1 || frames > 15000 || ar < 1 || n > 24576 || options.rank < 1 ||
                 options.rank > 128 || !std::isfinite(options.learning_rate) ||
                 options.learning_rate <= 0 || !std::isfinite(options.weight_decay) ||
                 options.weight_decay < 0 || !std::isfinite(options.gradient_clip) ||
@@ -186,13 +207,48 @@ class ArTrainer::Impl {
                 ggml_set_param(boundary);
                 boundaries.push_back(boundary);
             }
-            mask = tensor(n, n);
+            chunked = !options.dense_attention;
+            // Rows per attention block: about 256 MiB per [keys, rows, heads]
+            // F32 score tensor at the full key length, then evened out over blocks.
+            attention_rows = options.attention_rows ? options.attention_rows
+                : std::max<uint32_t>(64, uint32_t((size_t(256) << 20) / (size_t(n) * Q * sizeof(float))) / 64 * 64);
+            attention_rows = detail::balanced_rows(n, attention_rows);
+            // One block is the dense graph: keep its layer graphs, which need
+            // no recomputation around the attention.
+            blocked_attention = chunked && attention_rows < n;
+            logit_rows = detail::balanced_rows(targets, options.logit_rows ? options.logit_rows : 512U);
+            if (chunked)
+                chunk_weight = tensor(1, 1);
+            if (blocked_attention) {
+                attended = tensor(H, n);
+                ggml_set_param(attended);
+                attended_grad = tensor(H, n);
+                for (auto **t : {&q_all, &q_grad})
+                    *t = tensor(D, Q, n);
+                for (auto **t : {&k_all, &v_all, &k_grad, &v_grad})
+                    *t = tensor(D, K, n);
+                key_penalty = tensor(n, 1);
+                row_real = tensor(n, 1);
+                // The output graphs' [FF, rows] MLP activations otherwise set
+                // the workspace size; 2048 rows keep them under the q/k/v
+                // backward graph's.
+                layer_rows = detail::balanced_rows(n, options.layer_rows ? options.layer_rows : 2048U);
+                const int output_first = 3 * (options.dora ? 3 : 2);
+                for (int i = output_first; i < parameters_per_layer(); ++i)
+                    output_gradients.push_back(
+                        tensor(parameters[i].tensor->ne[0], parameters[i].tensor->ne[1]));
+            } else {
+                mask = tensor(n, n);
+            }
             incoming = tensor(H, n);
             outgoing = tensor(H, n);
-            prediction = tensor(kCodecSize + 1, targets);
-            target = tensor(kCodecSize + 1, targets);
+            const auto logit_capacity = chunked ? logit_rows : targets;
+            prediction = tensor(kCodecSize + 1, logit_capacity);
+            target = tensor(kCodecSize + 1, logit_capacity);
+            loss_scale = tensor(1, 1);
+            target_rows = tensor(1, targets);
             if (options.kl_weight > 0) {
-                teacher = tensor(kCodecSize + 1, targets);
+                teacher = tensor(kCodecSize + 1, logit_capacity);
                 kl_scale = tensor(1, 1);
                 teacher_entropy = tensor(1, 1);
             }
@@ -208,11 +264,53 @@ class ArTrainer::Impl {
                 set(p.tensor, p.values);
             for(const auto &entry:base_norms)set(entry.second,base_norm_values.at(entry.first));
             build_front();
-            build_tail();
-            for (int layer = 0; layer < L; ++layer)
-                build_block(layer);
+            const size_t alias_count = (targets / logit_rows + 2) +
+                (blocked_attention ? size_t(L) * 2 * (n / layer_rows + 2) : 0);
+            aliases.reset(ggml_init({alias_count * ggml_tensor_overhead(), nullptr, true}));
+            if (chunked)
+                build_logits();
+            else
+                build_tail();
+            if (blocked_attention) {
+                attention = std::make_unique<detail::AttentionChunks>(
+                    detail::AttentionChunks::Tensors{q_all, k_all, v_all, attended, attended_grad,
+                                                     q_grad, k_grad, v_grad, key_penalty, row_real},
+                    attention_rows);
+                layers.reserve(L);
+                for (int layer = 0; layer < L; ++layer)
+                    build_layer(layer);
+            } else {
+                for (int layer = 0; layer < L; ++layer)
+                    build_block(layer);
+            }
             std::map<std::string, ggml_gallocr_t> shapes;
             for (auto *graph : graphs()) {
+                if (chunked) {
+                    // Every graph shares one workspace: only persistent tensors
+                    // carry values between graphs, so it needs the largest
+                    // graph's size, not their sum. Reserving each now grows it
+                    // to that size before any graph is placed in it.
+                    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+                        auto *node = ggml_graph_node(graph, i);
+                        if (node->op == GGML_OP_MUL_MAT)
+                            ggml_mul_mat_set_prec(node, GGML_PREC_F32);
+                        if (node->op != GGML_OP_NONE &&
+                            !ggml_backend_supports_op(model.backend(), node))
+                            throw std::runtime_error(std::string("training backend lacks ") +
+                                                     ggml_op_name(node->op));
+                    }
+                    if (workspaces.empty()) {
+                        auto workspace =
+                            ggml_gallocr_new(ggml_backend_get_default_buffer_type(model.backend()));
+                        if (!workspace)
+                            throw std::runtime_error("cannot create training allocator");
+                        workspaces.push_back(workspace);
+                    }
+                    if (!ggml_gallocr_reserve(workspaces.front(), graph))
+                        throw std::runtime_error("cannot reserve training graph");
+                    graph_allocators[graph] = workspaces.front();
+                    continue;
+                }
                 std::string shape;
                 for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
                     auto *node = ggml_graph_node(graph, i);
@@ -258,6 +356,13 @@ class ArTrainer::Impl {
                          "layers, %zu workspace "
                          "shapes %.1f MiB\n",
                          frames, ar, options.rank, workspaces.size(), bytes / 1048576.0);
+            if (chunked)
+                std::fprintf(stderr,
+                             "[yue2:ar-train] attention in %zu blocks of %u rows, logits in "
+                             "blocks of %u rows\n",
+                             attention ? attention->size() : size_t(1), attention_rows, logit_rows);
+            else
+                std::fprintf(stderr, "[yue2:ar-train] dense attention\n");
         } catch (...) {
             for (auto workspace : workspaces)
                 ggml_gallocr_free(workspace);
@@ -301,7 +406,10 @@ class ArTrainer::Impl {
         return output;
     }
     int parameters_per_layer() const { return options.dora?21:14; }
-    ggml_tensor *block(ggml_context *ctx, ggml_tensor *x, int layer, bool adapt=true) {
+    struct Projections {
+        ggml_tensor *q, *k, *v; // [D, heads, n], q and k after RoPE
+    };
+    Projections projections(ggml_context *ctx, ggml_tensor *x, int layer, bool adapt) {
         const auto base = "model.layers." + std::to_string(layer) + ".";
         auto *normalized = norm(ctx, x, model.get(base + "input_layernorm.weight"));
         const auto attn = base + "self_attn.";
@@ -314,20 +422,30 @@ class ArTrainer::Impl {
                           0);
         k = ggml_rope_ext(ctx, k, positions, nullptr, D, GGML_ROPE_TYPE_NEOX, 0, 1e6F, 1, 0, 1, 0,
                           0);
-        q = ggml_permute(ctx, q, 0, 2, 1, 3);
-        k = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3));
-        v = ggml_cont(ctx, ggml_permute(ctx, v, 0, 2, 1, 3));
-        auto *scores =
-            ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, k, q), mask, 1 / std::sqrt(float(D)), 0);
-        auto *attended = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, v)), scores);
-        attended =
-            ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, attended, 0, 2, 1, 3)), H, n);
-        x = ggml_add(ctx, x, linear(ctx, attended, attn + "o_proj",adapt));
-        normalized = norm(ctx, x, model.get(base + "post_attention_layernorm.weight"));
+        return {q, k, v};
+    }
+    // The residual stream after attention (attended [H, n]) and the MLP.
+    ggml_tensor *output(ggml_context *ctx, ggml_tensor *x, ggml_tensor *attended, int layer,
+                        bool adapt) {
+        const auto base = "model.layers." + std::to_string(layer) + ".";
+        x = ggml_add(ctx, x, linear(ctx, attended, base + "self_attn.o_proj",adapt));
+        auto *normalized = norm(ctx, x, model.get(base + "post_attention_layernorm.weight"));
         auto *gate = linear(ctx, normalized, base + "mlp.gate_proj",adapt);
         auto *up = linear(ctx, normalized, base + "mlp.up_proj",adapt);
         return ggml_add(ctx, x,
                         linear(ctx, ggml_swiglu_split(ctx, gate, up), base + "mlp.down_proj",adapt));
+    }
+    ggml_tensor *block(ggml_context *ctx, ggml_tensor *x, int layer, bool adapt=true) {
+        const auto p = projections(ctx, x, layer, adapt);
+        return output(ctx, x, detail::dense_attention(ctx, p.q, p.k, p.v, mask), layer, adapt);
+    }
+    // GGML's cross-entropy gradient, (softmax - labels) / rows, assumes every
+    // label row sums to one: an all-zero padding row would still push on its
+    // logits. Multiplying the logits by the row's 0/1 weight zeroes that
+    // gradient exactly, gives the row a loss of zero, and leaves real rows
+    // bit for bit unchanged.
+    static ggml_tensor *masked_logits(ggml_context *ctx, ggml_tensor *logits, ggml_tensor *rows) {
+        return ggml_mul(ctx, logits, rows);
     }
     void build_front() {
         front.ctx = context();
@@ -345,12 +463,17 @@ class ArTrainer::Impl {
         auto *head = model.get("lm_head.weight");
         auto *semantic_head = fixed.f32_weight(ctx, head, kMusicEndToken, kCodecSize + 1);
         auto *logits = ggml_mul_mat(ctx, semantic_head, selected);
-        tail.task_loss = ggml_cross_entropy_loss(ctx, logits, target);
+        // The cross entropy averages over every target row. A shorter example
+        // is padded with all-zero label (and teacher) rows, which add nothing,
+        // so loss_scale (targets / real rows, exactly 1 when unpadded) turns
+        // the sum back into the mean over its real rows.
+        auto *scored = masked_logits(ctx, logits, target_rows);
+        tail.task_loss = ggml_mul(ctx, loss_scale, ggml_cross_entropy_loss(ctx, scored, target));
         ggml_set_output(tail.task_loss);
         tail.loss = tail.task_loss;
         if (options.kl_weight > 0) {
-            tail.kl_loss =
-                ggml_sub(ctx, ggml_cross_entropy_loss(ctx, logits, teacher), teacher_entropy);
+            tail.kl_loss = ggml_mul(ctx, loss_scale,
+                ggml_sub(ctx, ggml_cross_entropy_loss(ctx, scored, teacher), teacher_entropy));
             ggml_set_output(tail.kl_loss);
             tail.loss = ggml_add(ctx, tail.task_loss, ggml_mul(ctx, kl_scale, tail.kl_loss));
         }
@@ -398,17 +521,178 @@ class ArTrainer::Impl {
             ggml_build_forward_expand(graph.teacher_forward,ggml_cpy(ctx,common,boundaries[layer+1]));
         }
     }
+    // Logit rows [first, first + rows) of the targets, which follow position
+    // ar - 1. The loss is the dense one restricted to these rows, weighted by
+    // their share of the targets: the blocks' gradients sum to the dense one.
+    void build_logits() {
+        if (!aliases)
+            throw std::runtime_error("training alias context allocation failed");
+        for (uint32_t first = 0; first < targets; first += logit_rows) {
+            logit_graphs.emplace_back();
+            auto &block = logit_graphs.back();
+            block.first = first;
+            block.rows = std::min(logit_rows, targets - first);
+            const auto row = size_t(ar - 1 + first);
+            auto *rows = detail::alias(aliases.get(), boundaries.back(), H, block.rows, 1,
+                                       row * boundaries.back()->nb[1]);
+            ggml_set_param(rows);
+            block.ctx = context(true);
+            auto *ctx = block.ctx.get();
+            auto *hidden = norm(ctx, ggml_reshape_2d(ctx, rows, H, block.rows),
+                                model.get("model.norm.weight"));
+            auto *head = model.get("lm_head.weight");
+            auto *semantic_head = fixed.f32_weight(ctx, head, kMusicEndToken, kCodecSize + 1);
+            auto *logits = ggml_mul_mat(ctx, semantic_head, hidden);
+            auto part = [&](ggml_tensor *t) {
+                return ggml_view_2d(ctx, t, kCodecSize + 1, block.rows, t->nb[1], 0);
+            };
+            auto *scored = masked_logits(
+                ctx, logits,
+                ggml_view_2d(ctx, target_rows, 1, block.rows, target_rows->nb[1],
+                             first * target_rows->nb[1]));
+            block.task = ggml_cross_entropy_loss(ctx, scored, part(target));
+            ggml_set_output(block.task);
+            auto *sum = block.task;
+            if (options.kl_weight > 0) {
+                block.teacher = ggml_cross_entropy_loss(ctx, scored, part(teacher));
+                ggml_set_output(block.teacher);
+                sum = ggml_add(ctx, sum, ggml_mul(ctx, kl_scale, block.teacher));
+            }
+            auto *loss = ggml_mul(ctx, chunk_weight, sum);
+            ggml_set_loss(loss);
+            block.graph = ggml_new_graph_custom(ctx, C, true);
+            ggml_build_forward_expand(block.graph, ggml_cpy(ctx, logits, part(prediction)));
+            ggml_build_forward_expand(block.graph, loss);
+            ggml_build_backward_expand(ctx, block.graph, nullptr);
+            auto *gradient = ggml_graph_get_grad(block.graph, rows);
+            if (!gradient)
+                throw std::runtime_error("missing logit gradient");
+            ggml_build_forward_expand(
+                block.graph,
+                ggml_cpy(ctx, gradient,
+                         ggml_view_2d(ctx, incoming, H, block.rows, incoming->nb[1],
+                                      row * incoming->nb[1])));
+        }
+    }
+    // A layer around its attention: projections writes q/k/v, the shared
+    // AttentionChunks graphs attend, output adds attention and MLP. Backward
+    // runs output, attention, then projections, each recomputing its part.
+    // Output works row by row, so it runs in blocks of layer_rows rows: its
+    // adapter gradients add up in output_gradients across the blocks.
+    void build_layer(int layer) {
+        layers.emplace_back();
+        auto &graph = layers.back();
+        auto make = [&](bool gradients, size_t size = C) {
+            graph.contexts.push_back(context(gradients, size));
+            return graph.contexts.back().get();
+        };
+        auto *x = boundaries[layer];
+        const int first = layer * parameters_per_layer(), per_projection = options.dora ? 3 : 2;
+        const int output_first = first + 3 * per_projection;
+        gradient_sources.resize(parameters.size());
+        for (bool adapt : {true, false}) {
+            if (!adapt && !(options.dora || options.online_teacher))
+                break;
+            auto *ctx = make(false);
+            auto p = projections(ctx, x, layer, adapt);
+            auto *g = ggml_new_graph_custom(ctx, C, false);
+            ggml_build_forward_expand(g, ggml_cpy(ctx, p.q, q_all));
+            ggml_build_forward_expand(g, ggml_cpy(ctx, p.k, k_all));
+            ggml_build_forward_expand(g, ggml_cpy(ctx, p.v, v_all));
+            (adapt ? graph.projections : graph.projections_teacher) = g;
+        }
+        auto rows_of = [](ggml_context *ctx, ggml_tensor *t, uint32_t row, uint32_t count) {
+            return ggml_view_2d(ctx, t, t->ne[0], count, t->nb[1], size_t(row) * t->nb[1]);
+        };
+        for (uint32_t row = 0; row < n; row += layer_rows) {
+            const auto count = std::min(layer_rows, n - row);
+            auto *xa = detail::alias(aliases.get(), x, H, count, 1, size_t(row) * x->nb[1]);
+            auto *aa = detail::alias(aliases.get(), attended, H, count, 1, size_t(row) * attended->nb[1]);
+            ggml_set_param(xa);
+            ggml_set_param(aa);
+            for (bool adapt : {true, false}) {
+                if (!adapt && !(options.dora || options.online_teacher))
+                    break;
+                auto *ctx = make(false, C / 2);
+                auto *g = ggml_new_graph_custom(ctx, C / 2, false);
+                auto *y = output(ctx, ggml_reshape_2d(ctx, xa, H, count),
+                                 ggml_reshape_2d(ctx, aa, H, count), layer, adapt);
+                ggml_build_forward_expand(g, ggml_cpy(ctx, y, rows_of(ctx, boundaries[layer + 1], row, count)));
+                (adapt ? graph.output : graph.output_teacher).push_back(g);
+            }
+            auto *ctx = make(true, C / 2);
+            auto *y = output(ctx, ggml_reshape_2d(ctx, xa, H, count), ggml_reshape_2d(ctx, aa, H, count),
+                             layer, true);
+            auto *loss = ggml_sum(ctx, ggml_mul(ctx, y, rows_of(ctx, incoming, row, count)));
+            ggml_set_loss(loss);
+            auto *g = ggml_new_graph_custom(ctx, C / 2, true);
+            ggml_build_forward_expand(g, loss);
+            ggml_build_backward_expand(ctx, g, nullptr);
+            ggml_build_forward_expand(g, ggml_cpy(ctx, ggml_graph_get_grad(g, xa), rows_of(ctx, outgoing, row, count)));
+            ggml_build_forward_expand(g, ggml_cpy(ctx, ggml_graph_get_grad(g, aa), rows_of(ctx, attended_grad, row, count)));
+            for (int i = output_first; i < first + parameters_per_layer(); ++i) {
+                auto *gradient = ggml_graph_get_grad(g, parameters[i].tensor);
+                if (!gradient)
+                    throw std::runtime_error("missing adapter gradient");
+                auto *sum = output_gradients[i - output_first];
+                ggml_build_forward_expand(g, ggml_cpy(ctx, row ? ggml_add(ctx, sum, gradient) : gradient, sum));
+                gradient_sources[i] = sum;
+            }
+            graph.output_back.push_back(g);
+        }
+        {
+            auto *ctx = make(true);
+            auto p = projections(ctx, x, layer, true);
+            auto *loss = ggml_add(ctx, ggml_sum(ctx, ggml_mul(ctx, p.q, q_grad)),
+                                  ggml_add(ctx, ggml_sum(ctx, ggml_mul(ctx, p.k, k_grad)),
+                                           ggml_sum(ctx, ggml_mul(ctx, p.v, v_grad))));
+            ggml_set_loss(loss);
+            auto *g = ggml_new_graph_custom(ctx, C, true);
+            ggml_build_forward_expand(g, loss);
+            ggml_build_backward_expand(ctx, g, nullptr);
+            ggml_build_forward_expand(
+                g, ggml_cpy(ctx, ggml_add(ctx, outgoing, ggml_graph_get_grad(g, x)), outgoing));
+            for (int i = first; i < output_first; ++i) {
+                auto *gradient = ggml_graph_get_grad(g, parameters[i].tensor);
+                if (!gradient)
+                    throw std::runtime_error("missing adapter gradient");
+                ggml_set_output(gradient);
+                gradient_sources[i] = gradient;
+            }
+            graph.projections_back = g;
+        }
+    }
     std::vector<ggml_cgraph *> graphs() {
-        std::vector<ggml_cgraph *> result{front.forward, tail.backward};
+        std::vector<ggml_cgraph *> result{front.forward};
+        if (tail.backward)
+            result.push_back(tail.backward);
         for (auto &b : blocks) {
             result.push_back(b.forward);
             result.push_back(b.backward);
             if(b.teacher_forward)result.push_back(b.teacher_forward);
         }
+        for (auto &l : layers) {
+            for (auto *g : {l.projections, l.projections_teacher, l.projections_back})
+                if (g)
+                    result.push_back(g);
+            for (const auto *blocks_of : {&l.output, &l.output_teacher, &l.output_back})
+                result.insert(result.end(), blocks_of->begin(), blocks_of->end());
+        }
+        if (attention)
+            for (auto *g : attention->graphs())
+                result.push_back(g);
+        for (auto &b : logit_graphs)
+            result.push_back(b.graph);
         return result;
     }
     void compute(ggml_cgraph *graph, bool backward = false) {
-        if (!ggml_gallocr_alloc_graph(graph_allocators.at(graph), graph))
+        auto *allocator = graph_allocators.at(graph);
+        // The shared workspace places a graph once, the first time it runs:
+        // its tensors keep those addresses afterwards. Planning it explicitly
+        // keeps the allocator from reusing another graph's plan.
+        if (chunked && placed.insert(graph).second && !ggml_gallocr_reserve(allocator, graph))
+            throw std::runtime_error("training graph allocation failed");
+        if (!ggml_gallocr_alloc_graph(allocator, graph))
             throw std::runtime_error("training graph allocation failed");
         if (backward)
             ggml_graph_reset(graph);
@@ -416,58 +700,96 @@ class ArTrainer::Impl {
             throw std::runtime_error("training compute failed");
     }
     void inputs(const ArTrainingSample &sample, bool regularize = false) {
-        if (sample.prefix.empty() || sample.prefix.size() > ar || sample.codes.size() != frames ||
-            sample.prefix.back() != kMusicStartToken)
+        // An example may have fewer frames than the trainer holds (whole songs
+        // of different lengths). Its codes are followed by padding positions
+        // whose label rows stay zero; causal attention keeps them out of every
+        // real row, and loss_scale averages over the real rows only.
+        const auto real = static_cast<uint32_t>(sample.codes.size());
+        if (sample.prefix.empty() || sample.prefix.size() > ar || real < 1 || real > frames ||
+            (predict_end && real != frames) || sample.prefix.back() != kMusicStartToken)
             throw std::invalid_argument("AR sample shape or MUSIC_START prefix mismatch");
         last_actual_ar = static_cast<uint32_t>(sample.prefix.size());
         const auto pad = ar - last_actual_ar;
         std::vector<int32_t> ids(pad, kEodToken);
         ids.insert(ids.end(), sample.prefix.begin(), sample.prefix.end());
-        std::vector<float> labels(size_t(kCodecSize + 1) * targets, 0);
         for (auto token : ids)
             if (token < 0 || token >= kGenerationVocabSize)
                 throw std::invalid_argument("AR prefix token out of range");
+        // The label class of each target row (MUSIC_END is 0, code c is c + 1),
+        // or -1 for a padding row, whose label row stays all zero.
+        target_class.assign(targets, -1);
         for (uint32_t i = 0; i < frames; ++i) {
-            auto code = sample.codes[i];
+            const auto code = i < real ? sample.codes[i] : 0;
             if (code < 0 || code >= kCodecSize)
                 throw std::invalid_argument("AR codec target out of range");
-            labels[size_t(i) * (kCodecSize + 1) + code + 1] = 1;
+            if (i < real)
+                target_class[i] = code + 1;
             if (predict_end || i + 1 < frames)
                 ids.push_back(kCodecOffset + code);
         }
+        real_targets = real + (predict_end ? 1 : 0);
+        set(loss_scale, {static_cast<float>(double(targets) / double(real_targets))});
+        std::vector<float> real_rows(targets, 0);
+        std::fill(real_rows.begin(), real_rows.begin() + real_targets, 1.0F);
+        set(target_rows, real_rows);
         if (predict_end)
-            labels[size_t(frames) * (kCodecSize + 1)] = 1;
+            target_class[frames] = 0;
         if (ids.size() != n)
             throw std::runtime_error("AR teacher forcing shift mismatch");
         ggml_backend_tensor_set(token_ids, ids.data(), 0, ids.size() * sizeof(ids[0]));
         std::vector<int32_t> pos(n);
-        std::vector<float> attention_mask(size_t(n) * n, 0);
-        for (uint32_t i = 0; i < n; ++i) {
+        for (uint32_t i = 0; i < n; ++i)
             pos[i] = i >= pad ? i - pad : 0;
-            for (uint32_t j = 0; j < n; ++j)
-                if (j > i || (i >= pad && j < pad))
-                    attention_mask[size_t(i) * n + j] = -std::numeric_limits<float>::infinity();
-        }
         ggml_backend_tensor_set(positions, pos.data(), 0, pos.size() * sizeof(pos[0]));
-        set(mask, attention_mask);
-        set(target, labels);
+        std::vector<float> labels;
+        if (blocked_attention) {
+            std::vector<float> penalty, real_rows;
+            detail::attention_padding(n, pad, penalty, real_rows);
+            set(key_penalty, penalty);
+            set(row_real, real_rows);
+        } else {
+            std::vector<float> attention_mask(size_t(n) * n, 0);
+            for (uint32_t i = 0; i < n; ++i)
+                for (uint32_t j = 0; j < n; ++j)
+                    if (j > i || (i >= pad && j < pad))
+                        attention_mask[size_t(i) * n + j] = -std::numeric_limits<float>::infinity();
+            set(mask, attention_mask);
+        }
+        if (!chunked) {
+            labels = label_rows(0, targets);
+            set(target, labels);
+        }
         last_kl_scale = regularize ? options.kl_weight : 0;
+        teacher_source = nullptr;
         if (teacher) {
             if (last_kl_scale > 0) {
-                if (sample.teacher_probabilities.size() != labels.size() ||
+                if (sample.teacher_probabilities.size() != size_t(kCodecSize + 1) * targets ||
                     !std::isfinite(sample.teacher_entropy))
                     throw std::runtime_error("missing/invalid frozen teacher distribution");
                 // Prepared distributions were checked completely once.
                 if (!sample.teacher_validated)
                     check_teacher(sample);
-                set(teacher, sample.teacher_probabilities);
+                if (chunked)
+                    teacher_source = sample.teacher_probabilities.data();
+                else
+                    set(teacher, sample.teacher_probabilities);
                 set(teacher_entropy, {sample.teacher_entropy});
             } else {
-                set(teacher, labels);
+                // Inactive: the labels stand in, weighted by zero.
+                if (!chunked)
+                    set(teacher, labels);
                 set(teacher_entropy, {0});
             }
             set(kl_scale, {last_kl_scale});
         }
+    }
+    // One-hot label rows [first, first + count).
+    std::vector<float> label_rows(uint32_t first, uint32_t count) const {
+        std::vector<float> labels(size_t(kCodecSize + 1) * count, 0);
+        for (uint32_t i = 0; i < count; ++i)
+            if (target_class[first + i] >= 0)
+                labels[size_t(i) * (kCodecSize + 1) + target_class[first + i]] = 1;
+        return labels;
     }
     void check_teacher(const ArTrainingSample &sample) const {
         if (sample.teacher_probabilities.size() != size_t(kCodecSize + 1) * targets ||
@@ -491,7 +813,9 @@ class ArTrainer::Impl {
                 }
                 sum += data[col];
             }
-            if (std::abs(sum - 1) > 1e-4)
+            // A padding row (past a shorter example's real codes) is all zero.
+            const bool padding = row >= sample.codes.size() + (predict_end ? 1 : 0);
+            if (padding ? sum != 0 : std::abs(sum - 1) > 1e-4)
                 status[row] = 3;
         });
         if (std::find(status.begin(), status.end(), 1) != status.end())
@@ -508,31 +832,122 @@ class ArTrainer::Impl {
     }
     float forward(bool common_teacher=false) {
         compute(front.forward);
+        auto run = [this](ggml_cgraph *g, bool backward) { compute(g, backward); };
+        for (auto &graph : layers) {
+            const bool common = common_teacher && graph.projections_teacher;
+            compute(common ? graph.projections_teacher : graph.projections);
+            attention->forward(run);
+            for (auto *g : common ? graph.output_teacher : graph.output)
+                compute(g);
+        }
         for (auto &graph : blocks)
             compute(common_teacher && graph.teacher_forward ? graph.teacher_forward : graph.forward);
-        compute(tail.backward, true);
-        const auto loss = get(tail.loss)[0];
-        if (!std::isfinite(loss))
+        if (chunked) {
+            logits_forward();
+        } else {
+            compute(tail.backward, true);
+            last_cross_entropy = get(tail.task_loss)[0];
+            last_teacher_kl = tail.kl_loss ? get(tail.kl_loss)[0] : 0;
+            last_loss = get(tail.loss)[0];
+        }
+        if (!std::isfinite(last_loss))
             throw std::runtime_error("nonfinite training loss");
-        return loss;
+        return last_loss;
+    }
+    // The semantic logits and loss block by block. Each block also leaves its
+    // rows of the final hidden state's gradient in incoming; rows before the
+    // targets (and blocks of padding rows, which have zero labels and zero
+    // teacher rows) have none.
+    void logits_forward() {
+        ggml_backend_tensor_memset(incoming, 0, 0, ggml_nbytes(incoming));
+        const auto rows_total = size_t(kCodecSize + 1) * targets;
+        for (auto *captured : {&captured_logits, &captured_target, &captured_teacher}) {
+            captured->clear();
+            captured->shrink_to_fit();
+        }
+        if (capture) {
+            captured_logits.assign(rows_total, 0);
+            captured_target.assign(rows_total, 0);
+            if (teacher)
+                captured_teacher.assign(rows_total, 0);
+        }
+        double task = 0, teacher_ce = 0;
+        for (auto &block : logit_graphs) {
+            if (!capture && block.first >= real_targets)
+                continue;
+            const auto labels = label_rows(block.first, block.rows);
+            const auto offset = size_t(kCodecSize + 1) * block.first;
+            ggml_backend_tensor_set(target, labels.data(), 0, labels.size() * sizeof(float));
+            if (teacher) {
+                const float *source = teacher_source ? teacher_source + offset : labels.data();
+                ggml_backend_tensor_set(teacher, source, 0, labels.size() * sizeof(float));
+                if (capture)
+                    std::copy(source, source + labels.size(), captured_teacher.begin() + offset);
+            }
+            // loss_scale * rows / targets = rows / real rows.
+            set(chunk_weight, {static_cast<float>(double(block.rows) / double(real_targets))});
+            compute(block.graph, true);
+            const double share = double(block.rows) / double(targets);
+            task += share * get(block.task)[0];
+            if (block.teacher)
+                teacher_ce += share * get(block.teacher)[0];
+            if (capture) {
+                std::copy(labels.begin(), labels.end(), captured_target.begin() + offset);
+                ggml_backend_tensor_get(prediction, captured_logits.data() + offset, 0,
+                                        labels.size() * sizeof(float));
+            }
+        }
+        const double scale = double(targets) / double(real_targets);
+        last_cross_entropy = static_cast<float>(scale * task);
+        last_teacher_kl = 0;
+        last_loss = last_cross_entropy;
+        if (teacher) {
+            last_teacher_kl = static_cast<float>(scale * (teacher_ce - get(teacher_entropy)[0]));
+            last_loss = static_cast<float>(double(last_cross_entropy) + double(last_kl_scale) * last_teacher_kl);
+        }
+    }
+    // Backward through one chunked layer, incoming to outgoing. Each part
+    // recomputes its forward; output's gradients are read before the shared
+    // workspace is reused.
+    void layer_backward(int layer) {
+        auto &graph = layers[layer];
+        auto run = [this](ggml_cgraph *g, bool backward) { compute(g, backward); };
+        compute(graph.projections);
+        attention->forward(run);
+        for (auto *g : graph.output_back)
+            compute(g, true);
+        attention->backward(run);
+        compute(graph.projections_back, true);
+        // Output gradients were summed into persistent tensors; the q/k/v
+        // ones are still in the workspace from the graph just run.
+        const int first = layer * parameters_per_layer(), last = first + parameters_per_layer();
+        for (int i = first; i < last; ++i)
+            download(gradient_sources[i], parameters[i].gradient);
     }
     ArTrainingResult step(const ArTrainingSample &sample, bool update) {
         const auto inputs_start = Clock::now();
         inputs(sample, true);
         const double inputs_seconds = since(inputs_start);
+        // A step without an update is the snapshot save_diagnostics writes.
+        capture = !update;
         const float loss = forward();
+        capture = false;
         double optimizer_seconds = 0;
-        const float cross_entropy = get(tail.task_loss)[0];
-        const float teacher_kl = tail.kl_loss ? get(tail.kl_loss)[0] : 0;
+        const float cross_entropy = last_cross_entropy;
+        const float teacher_kl = last_teacher_kl;
         double squared = 0;
         std::future<void> scan;
         for (int layer = L - 1; layer >= 0; --layer) {
-            auto &graph = blocks[layer];
-            compute(graph.backward, true);
-            const auto download_start = Clock::now();
             const int first = layer * parameters_per_layer(), last = first + parameters_per_layer();
-            for (int i = first; i < last; ++i)
-                download(ggml_graph_get_grad(graph.backward, parameters[i].tensor), parameters[i].gradient);
+            if (blocked_attention) {
+                layer_backward(layer);
+            } else {
+                compute(blocks[layer].backward, true);
+            }
+            const auto download_start = Clock::now();
+            if (!blocked_attention)
+                for (int i = first; i < last; ++i)
+                    download(ggml_graph_get_grad(blocks[layer].backward, parameters[i].tensor), parameters[i].gradient);
             // Finite checks and the norm reduction overlap the next layer's
             // backward pass. Each scan waits for the previous one, so the
             // global sum keeps exactly the former serial order.
@@ -601,10 +1016,18 @@ class ArTrainer::Impl {
     // graph reproduces prepare_teacher's distribution bit for bit.
     void distribution(ArTrainingSample &sample) {
         inputs(sample, false);
+        capture = chunked;
         forward(true);
-        auto probabilities = get(prediction);
+        capture = false;
+        auto probabilities = chunked ? std::move(captured_logits) : get(prediction);
+        captured_logits.clear();
         double entropy = 0;
-        for (uint32_t row = 0; row < targets; ++row) {
+        // Padding rows hold no distribution, so the KL term (and the entropy
+        // it subtracts, still averaged over every row as the loss is) only
+        // counts real ones.
+        const auto real = static_cast<uint32_t>(sample.codes.size()) + (predict_end ? 1 : 0);
+        std::fill(probabilities.begin() + std::ptrdiff_t(real) * (kCodecSize + 1), probabilities.end(), 0.0F);
+        for (uint32_t row = 0; row < real; ++row) {
             auto *data = probabilities.data() + size_t(row) * (kCodecSize + 1);
             const auto largest = *std::max_element(data, data + kCodecSize + 1);
             double sum = 0;
@@ -708,10 +1131,18 @@ class ArTrainer::Impl {
             for (auto id : ids)
                 extra.back().push_back(static_cast<float>(id));
             add("token_ids", extra.back(), n);
-            snapshot("target", target);
-            snapshot("logits", prediction);
+            // Blocked logits keep the whole of the last step(update=false) on the host.
+            auto rows = [&](const std::string &name, ggml_tensor *t, const std::vector<float> &host) {
+                if (!chunked)
+                    return snapshot(name, t);
+                if (host.size() != size_t(kCodecSize + 1) * targets)
+                    throw std::runtime_error("diagnostics need a step without an update first");
+                add(name, host, kCodecSize + 1, targets);
+            };
+            rows("target", target, captured_target);
+            rows("logits", prediction, captured_logits);
             if (teacher) {
-                snapshot("teacher_probabilities", teacher);
+                rows("teacher_probabilities", teacher, captured_teacher);
                 gguf_set_val_f32(file, "yue2.training.teacher_entropy", get(teacher_entropy)[0]);
                 gguf_set_val_f32(file, "yue2.training.active_kl_weight", last_kl_scale);
             }
@@ -811,10 +1242,31 @@ class ArTrainer::Impl {
     std::vector<ggml_tensor *> boundaries;
     ggml_tensor *target = nullptr, *mask = nullptr, *positions = nullptr, *token_ids = nullptr;
     ggml_tensor *incoming = nullptr, *outgoing = nullptr, *prediction = nullptr;
-    ggml_tensor *teacher = nullptr, *teacher_entropy = nullptr, *kl_scale = nullptr;
+    ggml_tensor *teacher = nullptr, *teacher_entropy = nullptr, *kl_scale = nullptr, *loss_scale = nullptr;
     float last_kl_scale = 0;
+    float last_loss = 0, last_cross_entropy = 0, last_teacher_kl = 0;
     Graphs front, tail;
     std::vector<Graphs> blocks;
+    // Row-blocked attention and logits (unless options.dense_attention).
+    // chunked: logits in blocks and one shared workspace; blocked_attention:
+    // also attention in query blocks (more than one block of rows).
+    bool chunked = false, blocked_attention = false, capture = false;
+    uint32_t attention_rows = 0, logit_rows = 0, real_targets = 0;
+    ggml_tensor *q_all = nullptr, *k_all = nullptr, *v_all = nullptr, *attended = nullptr;
+    ggml_tensor *q_grad = nullptr, *k_grad = nullptr, *v_grad = nullptr, *attended_grad = nullptr;
+    ggml_tensor *key_penalty = nullptr, *row_real = nullptr, *chunk_weight = nullptr;
+    ggml_tensor *target_rows = nullptr; // [1, targets]: 1 at real rows, 0 at padding
+    std::unique_ptr<detail::AttentionChunks> attention;
+    Context aliases{nullptr, ggml_free};
+    std::vector<LayerGraphs> layers;
+    std::vector<LogitGraph> logit_graphs;
+    std::vector<ggml_tensor *> gradient_sources; // where each adapter gradient is read
+    std::vector<ggml_tensor *> output_gradients; // one layer's output gradients, summed over row blocks
+    uint32_t layer_rows = 0;
+    std::set<ggml_cgraph *> placed;
+    std::vector<int32_t> target_class;
+    const float *teacher_source = nullptr;
+    std::vector<float> captured_logits, captured_target, captured_teacher;
     uint64_t optimizer_step = 0;
 };
 

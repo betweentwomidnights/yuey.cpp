@@ -238,13 +238,42 @@ EngravedScore score_from_events(const json::Value & events, const json::Value & 
         }();
     if (!key_ok) throw std::invalid_argument("Unsupported key");
     if (events.type != json::Type::array) throw std::invalid_argument("Events must be an array");
-    long long numerator = 4, denominator = 4;
+    // The score's meter is the one that covers the most of the segment. The
+    // transcriber often reports a stray meter (1/8, 3/8, 5/8) for the first
+    // fraction of a second before the real one starts; a meter covering less
+    // than one bar of the main meter in total is ignored. Anything longer is
+    // a real change, which one M: line cannot engrave, so it is refused.
+    struct Meter { double start; long long numerator, denominator; };
+    std::vector<Meter> meters;
     for (const auto & event : events.array) {
-        if (optional_int(event, "meter_numerator") > 0 && optional_int(event, "meter_denominator") > 0) {
-            numerator = optional_int(event, "meter_numerator");
-            denominator = optional_int(event, "meter_denominator");
-            break;
+        if (!optional_int(event, "meter_numerator")) continue;
+        const double start = as_double(field(event, "time_seconds"), "onset");
+        if (!std::isfinite(start)) throw std::invalid_argument("Nonfinite onset");
+        const auto meter_denominator = as_int(field(event, "meter_denominator"), "meter");
+        if (meters.empty() || meters.back().numerator != optional_int(event, "meter_numerator") ||
+            meters.back().denominator != meter_denominator) {
+            meters.push_back({start, optional_int(event, "meter_numerator"), meter_denominator});
         }
+    }
+    std::map<std::pair<long long, long long>, double> coverage;
+    for (std::size_t i = 0; i < meters.size(); ++i) {
+        const double from = std::clamp(meters[i].start, 0.0, seconds);
+        const double to = i + 1 < meters.size() ? std::clamp(meters[i + 1].start, from, seconds) : seconds;
+        coverage[{meters[i].numerator, meters[i].denominator}] += to - from;
+    }
+    long long numerator = 4, denominator = 4;
+    double covered = -1, others = 0;
+    for (const auto & meter : meters) {
+        // Ties go to the meter that appears first.
+        const auto seconds_in = coverage.at({meter.numerator, meter.denominator});
+        if (seconds_in > covered) { covered = seconds_in; numerator = meter.numerator; denominator = meter.denominator; }
+    }
+    for (const auto & [meter, seconds_in] : coverage) {
+        if (meter != std::make_pair(numerator, denominator)) others += seconds_in;
+    }
+    if (meters.size() > 1 && numerator > 0 && denominator > 0 &&
+        others > static_cast<double>(numerator) * 4 / static_cast<double>(denominator) * 60 / bpm) {
+        throw std::invalid_argument("Changing meter needs explicit review");
     }
     if ((denominator != 2 && denominator != 4 && denominator != 8 && denominator != 16) || numerator < 1 || numerator > 12) {
         throw std::invalid_argument("Unsupported meter");
@@ -260,14 +289,10 @@ EngravedScore score_from_events(const json::Value & events, const json::Value & 
     std::vector<Note> voices[2];
     std::vector<double> rounding;
     long long invalid = 0;
-    std::set<std::pair<long long, long long>> meter_changes;
     for (const auto & event : events.array) {
         const double start = as_double(field(event, "time_seconds"), "onset");
         if (!std::isfinite(start)) throw std::invalid_argument("Nonfinite onset");
         const auto at = std::max(0LL, round_half_even(start * scale));
-        if (optional_int(event, "meter_numerator")) {
-            meter_changes.emplace(optional_int(event, "meter_numerator"), as_int(field(event, "meter_denominator"), "meter"));
-        }
         const auto * chord_value = event.find("chord");
         const auto chord = chord_value && chord_value->type == json::Type::string ? chord_name(chord_value->text) : "";
         if (at < limit && !chord.empty()) chords[at] = chord;
@@ -288,7 +313,6 @@ EngravedScore score_from_events(const json::Value & events, const json::Value & 
             voices[track].push_back({at, finish, static_cast<int>(pitch)});
         }
     }
-    if (meter_changes.size() > 1) throw std::invalid_argument("Changing meter needs explicit review");
 
     std::vector<std::string> lines{"X:1", "T:", "M:" + std::to_string(numerator) + "/" + std::to_string(denominator), "L:1/16",
                                    "Q:1/4=" + std::to_string(round_half_even(bpm)),

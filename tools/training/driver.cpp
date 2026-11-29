@@ -137,7 +137,8 @@ public:
             if (std::string(name) == "companion" && !trains_with_companion(o)) continue;
             if (!fs::is_regular_file(from_utf8(text(models, name)))) throw std::invalid_argument(std::string("Training model missing: ") + name);
         }
-        const auto rows = inventory(from_utf8(text(request_, "dataset")), integer(member(o, "window_seconds")), integer(member(o, "seed")));
+        const bool lyrics = trains_lyrics(o);
+        const auto rows = inventory(from_utf8(text(request_, "dataset")), integer(member(o, "window_seconds")), integer(member(o, "seed")), lyrics);
         const auto device = get(runtime_, "device", S("cuda"));
         // Runtime is immutable. Every helper verifies source, cache and model
         // hashes on resume; resolved preparation is retained for inspection.
@@ -148,12 +149,24 @@ public:
         if (o.find("evaluation_scope")) training.object["evaluation_scope"] = member(o, "evaluation_scope");
         if (o.find("teacher_cache")) training.object["teacher_cache"] = member(o, "teacher_cache");
         if (truthy(get(o, "teacher_online", B(false)))) training.object["teacher"] = S("online");
-        const auto cfg = make({{"format", S("yue2-ar-training-v1")}, {"workspace", P(workspace_)}, {"output", P(data_)},
+        auto cfg = make({{"format", S("yue2-ar-training-v1")}, {"workspace", P(workspace_)}, {"output", P(data_)},
             {"dataset", member(request_, "dataset")}, {"bin", P(binary)}, {"device", device}, {"name", member(state_, "name")},
             {"models", models}, {"trigger", member(o, "trigger")}, {"sources", rows}, {"inference_urls", json::array()},
             {"score_binary", P(binary / suffix("yue2-score"))}, {"training_binary", P(binary / suffix("yue2-ar-train"))},
             {"training_dataset", P(data_ / "dataset.json")}, {"stop_file", P(run_ / "stop.request")},
             {"preparation", make({{"window_seconds", member(o, "window_seconds")}})}, {"training", training}});
+        // A lyrics run prepares every window for NAR (dataset.json) and a
+        // separate AR manifest of song starts. Named only for lyrics runs, so
+        // every earlier job keeps its identity.
+        const bool song_start = lyrics || o.find("ar_seconds");
+        if (song_start) cfg.object["ar_dataset"] = P(data_ / "ar-dataset.json");
+        if (lyrics) cfg.object["preparation"].object["lyrics"] = B(true);
+        // Longer AR examples than the window: the fit counts updates, since
+        // a token budget in window lengths no longer says how many.
+        if (o.find("ar_seconds")) {
+            cfg.object["preparation"].object["ar_seconds"] = member(o, "ar_seconds");
+            cfg.object["training"].object["steps"] = member(o, "ar_steps");
+        }
         const auto path = run_ / "ar-job.json";
         if (fs::exists(path) && !python_equal(read_json(path), cfg)) throw std::invalid_argument("Resolved dataset/runtime changed; create a new run");
         save(path, cfg);
@@ -168,9 +181,10 @@ public:
                 "vae-targets-native", run_ / "vae-targets" / "progress.json");
         const auto dataset = read_json(from_utf8(text(cfg, "training_dataset")));
         const auto eligible = eligible_rows(dataset);
+        const auto ar_rows = ar_eligible_rows(data_, eligible);
         auto weights = fs::file_size(from_utf8(text(models, "base")));
         if (trains_with_companion(o)) weights += fs::file_size(from_utf8(text(models, "companion")));
-        const auto estimate = ar_resource_estimate(eligible, o, device.text, weights);
+        const auto estimate = ar_resource_estimate(ar_rows, o, device.text, weights);
         // The teacher cache is released before NAR conditioning is written.
         const auto conditioning = conditioning_bytes(eligible, get(o, "conditioning_storage", S("cache")).text,
                                                      get(o, "evaluation_scope", S("full")).text);
@@ -183,10 +197,20 @@ public:
                 {"excluded", I(static_cast<long long>(all.size() - eligible.size()))}, {"train_examples", I(train)},
                 {"validation_examples", I(validation)}, {"estimated_conditioning_gib", F(static_cast<double>(conditioning) / gib)},
                 {"estimated_peak_disk_gib", F(peak / gib)},
-                {"storage_options", storage_options(eligible, o, expert_bytes(from_utf8(text(models, "base"))))},
+                {"storage_options", storage_options(eligible, o, expert_bytes(from_utf8(text(models, "base"))), &ar_rows)},
                 {"free_disk_gib", F(static_cast<double>(fs::space(run_).available) / gib)},
                 {"estimated_ar_host_ram_gib", member(estimate, "estimated_ar_host_ram_gib")},
                 {"estimated_teacher_disk_gib", member(estimate, "estimated_teacher_disk_gib")}});
+        // The AR fitter's peak GPU memory follows its longest example; a
+        // client compares this with the device before training.
+        if (estimate.find("estimated_ar_vram_gib")) {
+            update({{"ar_positions", member(estimate, "ar_positions")}, {"estimated_ar_vram_gib", member(estimate, "estimated_ar_vram_gib")}});
+        }
+        if (song_start) {
+            long long ar_train = 0, ar_validation = 0;
+            for (const auto & row : ar_rows) { ar_train += text(row, "split") == "train"; ar_validation += text(row, "split") == "validation"; }
+            update({{"ar_train_examples", I(ar_train)}, {"ar_validation_examples", I(ar_validation)}});
+        }
     }
 
     void fit(const std::string & expert, const fs::path & config, const fs::path & folder, long long budget) {
@@ -217,9 +241,11 @@ public:
     void check_disk(const fs::path & ar_folder, const fs::path & nar_data) {
         const auto data = read_json(from_utf8(text(config(), "training_dataset")));
         const auto eligible = eligible_rows(data);
+        const auto ar_rows = ar_eligible_rows(data_, eligible);
         const bool ar_done = fs::exists(ar_folder / "selection.json");
         const bool complete = fs::exists(nar_data / "dataset.json") && truthy(get(read_json(nar_data / "dataset.json"), "completed", B(false)));
-        const double needed = remaining_disk_bytes(eligible, options_, ar_done, folder_bytes(ar_folder / "teacher"), complete, folder_bytes(nar_data));
+        const double needed = remaining_disk_bytes(eligible, options_, ar_done, folder_bytes(ar_folder / "teacher"), complete, folder_bytes(nar_data),
+                                                   &ar_rows);
         const auto free = static_cast<double>(fs::space(run_).available);
         if (free < needed) {
             char message[160];

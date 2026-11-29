@@ -81,6 +81,26 @@ void check_windows_and_scores() {
     const auto score = training::score_from_events(events, json::from_integer(2), 120, "C");
     assert(score.abc.find("\"C\"=C4z12|") != std::string::npos);
     assert(json::stringify(score.stats.object.at("retained_monophonic_notes")) == "1");
+
+    // Meter: the one covering most of the segment. A stray opening meter
+    // shorter than a bar of it (the transcriber's 1/8 at 0 s) is ignored; a
+    // real change is still refused, since one M: line cannot engrave it.
+    const auto metered = [](const char * first, const char * second, double change, double seconds) {
+        const auto text = std::string(R"([{"time_seconds":0,"meter_numerator":)") + first + R"(,"notes":[]},{"time_seconds":)" +
+            std::to_string(change) + R"(,"meter_numerator":)" + second +
+            R"(,"notes":[{"pitch":60,"end_time_seconds":)" + std::to_string(change + 0.5) + R"(,"track":0}]}])";
+        return training::score_from_events(json::parse(text), json::from_double(seconds), 120, "C");
+    };
+    // At 120 bpm a 4/4 bar is 2 s; the stray 1/8 lasts 0.2 s.
+    assert(metered(R"(1,"meter_denominator":8)", R"(4,"meter_denominator":4)", 0.2, 10).abc.find("\nM:4/4\n") != std::string::npos);
+    assert(metered(R"(5,"meter_denominator":8)", R"(3,"meter_denominator":4)", 1.3, 10).abc.find("\nM:3/4\n") != std::string::npos);
+    assert(rejection([&] { metered(R"(4,"meter_denominator":4)", R"(3,"meter_denominator":4)", 5, 10); }) ==
+           "Changing meter needs explicit review");
+    // One meter, as before.
+    const auto steady = training::score_from_events(
+        json::parse(R"([{"time_seconds":0,"meter_numerator":3,"meter_denominator":4,"notes":[{"pitch":60,"end_time_seconds":0.5,"track":0}]}])"),
+        json::from_integer(2), 120, "C");
+    assert(steady.abc.find("\nM:3/4\n") != std::string::npos);
 }
 
 void check_settings() {

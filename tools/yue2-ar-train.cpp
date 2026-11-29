@@ -87,7 +87,8 @@ int main(int argc, char **argv) {
                                                 "--retention-prefix",  "--retention-tokens"};
         const std::set<std::string> flags{"--predict-end", "--probe-only", "--instrumental",
                                           "--shuffle-samples", "--dora", "--group-samples",
-                                          "--prepare-teacher-only", "--teacher-online", "--dequantize-base"};
+                                          "--prepare-teacher-only", "--teacher-online", "--dequantize-base",
+                                          "--dense-attention"};
         const std::set<std::string> values{"--model",
                                            "--prefix",
                                            "--tokens",
@@ -115,11 +116,12 @@ int main(int argc, char **argv) {
                                            "--early-stop-patience",
                                            "--early-stop-min-steps", "--dataset", "--stop-file", "--eval-scope",
                                            "--teacher-cache", "--teacher-identity",
-                                           "--teacher-base-sha256", "--teacher-companion-sha256"};
+                                           "--teacher-base-sha256", "--teacher-companion-sha256",
+                                           "--attention-rows", "--logit-rows", "--layer-rows"};
         for (int i = 1; i < argc; ++i) {
             const std::string key = argv[i];
             if (key == "--help") {
-                std::cout << "Experimental semantic AR LoRA/DoRA trainer (fixed frames, "
+                std::cout << "Experimental semantic AR LoRA/DoRA trainer (shorter examples padded to the longest, "
                              "masked variable prefixes).\n"
                              "--model BF16.gguf --prefix prefix.i32 --tokens codes.i32 "
                              "--out NEW_DIR\n"
@@ -144,6 +146,9 @@ int main(int argc, char **argv) {
                              " files (no --out) and exit. Host RAM then holds one teacher window.\n"
                              "[--teacher-online] computes each update's frozen teacher with an extra\n"
                              " common-model forward instead: no cache, bit-identical distributions.\n"
+                             "[--attention-rows N --logit-rows N --layer-rows N] row blocks for attention,\n"
+                             " the logits and the output/MLP graphs"
+                             " (0 or absent: automatic); [--dense-attention] the whole-sequence graphs.\n"
                              "[--probe-only] [--predict-end (only for genuine complete "
                              "sequences)]\n"
                              "Prefix preparation: --prefix-out NEW.i32 --tokenizer "
@@ -226,15 +231,21 @@ int main(int argc, char **argv) {
         else if (args.count("--prefix") || args.count("--tokens"))
             throw std::runtime_error("single and multi-sample options are mutually exclusive");
         if(args.count("--group-samples")&&groups.empty())throw std::runtime_error("group sampling requires a dataset manifest");
-        size_t max_prefix = 0;
-        const auto frames = samples.front().codes.size();
+        // The trainer holds the longest example; shorter ones (whole songs of
+        // different lengths) are padded and their padding is left out of the loss.
+        size_t max_prefix = 0, frames = 0;
         for (const auto *group : {&samples, &validation, &retention})
             for (const auto &sample : *group) {
-                if (sample.codes.size() != frames || sample.prefix.empty())
-                    throw std::runtime_error(
-                        "all examples must share a nonempty fixed frame count");
+                if (sample.codes.empty() || sample.prefix.empty())
+                    throw std::runtime_error("every example needs a nonempty prefix and frames");
                 max_prefix = std::max(max_prefix, sample.prefix.size());
+                frames = std::max(frames, sample.codes.size());
             }
+        if (args.count("--predict-end"))
+            for (const auto *group : {&samples, &validation, &retention})
+                for (const auto &sample : *group)
+                    if (sample.codes.size() != frames)
+                        throw std::runtime_error("--predict-end requires a fixed frame count");
         if (args.count("--max-prefix")) {
             const auto requested = std::stoul(args.at("--max-prefix"));
             if (requested < max_prefix)
@@ -302,6 +313,13 @@ int main(int argc, char **argv) {
             throw std::runtime_error("--teacher-online needs a positive KL weight and no teacher cache");
         options.online_teacher = teacher_online;
         options.dequantize_base = args.count("--dequantize-base") != 0;
+        options.dense_attention = args.count("--dense-attention") != 0;
+        if (args.count("--attention-rows"))
+            options.attention_rows = static_cast<uint32_t>(std::stoul(args.at("--attention-rows")));
+        if (args.count("--logit-rows"))
+            options.logit_rows = static_cast<uint32_t>(std::stoul(args.at("--logit-rows")));
+        if (args.count("--layer-rows"))
+            options.layer_rows = static_cast<uint32_t>(std::stoul(args.at("--layer-rows")));
         yue2::detail::ArTeacherProvenance provenance;
         std::vector<std::string> teacher_paths;
         if (teacher_cached) {

@@ -20,6 +20,14 @@ struct ArTrainingOptions {
     // Load a quantized base's projections as F16 instead of dequantizing them
     // in each graph: the reference quantized training was validated against.
     bool dequantize_base = false;
+    // Attention and the semantic logits run in blocks of rows, so memory grows
+    // with positions times block rows rather than positions squared (whole
+    // songs). Equivalent to the dense graphs within F32 rounding. 0 picks the
+    // block size; dense_attention keeps the former whole-sequence graphs.
+    bool dense_attention = false;
+    std::uint32_t attention_rows = 0;
+    std::uint32_t logit_rows = 0;
+    std::uint32_t layer_rows = 0; // the row-wise output/MLP graphs, when attention is in blocks
     std::uint32_t seed = 831001;
     std::vector<LoraAdapterSpec> fixed_adapters;
     // Hash model, runtime, fixed adapters, exact prefix and target streams.
