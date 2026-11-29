@@ -252,32 +252,38 @@ loss equals its unpadded loss (checked on CUDA to 6.7e-6 at 500 of 750 frames).
 A run with `ar_seconds` counts AR updates directly (`training.steps` in
 `ar-job.json`), since a token budget in window lengths no longer says how many.
 
-**Longer is VRAM-heavy.** The AR fitter's attention is dense, so its memory
-grows with the square of the positions in the longest example: the prefix (a
-full-song score is several thousand tokens) plus 25 frames per second. Measured
-peak GPU memory of one fitter process (CUDA on a DGX Spark GB10, Q4_K_M base,
-DoRA rank 32, KL 0.2, one step on synthetic examples):
+**Longer needs more VRAM, now about linearly.** The AR fitter runs attention in
+blocks of query rows (each block attends to the keys before it, and the
+backward pass recomputes each block), the semantic logits and cross entropy in
+blocks of 512 rows, and each layer's output/MLP graphs in blocks of about 2,048
+rows, all in one shared workspace. Memory then grows with the positions, not
+their square, and gradients match the former dense graphs to F32 rounding
+(`yue2-ar-attention-test`; `--dense-attention` keeps the dense graphs).
+Measured on a DGX Spark GB10 (CUDA, Q4_K_M base, DoRA rank 32, KL 0.2,
+synthetic examples), peak GPU memory of one fitter process and seconds per step:
 
-| Positions | About | Peak VRAM |
-| ---: | --- | ---: |
-| 1,899 | 30 s with lyrics and its score | 4.6 GiB |
-| 2,999 | 60 s | 6.7 GiB |
-| 4,249 | 90 s | 10.6 GiB |
-| 5,499 | 120 s | 14.7 GiB |
-| 7,999 | 180 s | 25.2 GiB |
-| 9,999 | 240 s, a whole 4-minute song | 36.0 GiB |
+| Positions | About | Dense peak | Dense s/step | Blocked peak | Blocked s/step |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1,899 | 30 s with lyrics and its score | 4.65 GiB | 2.33 | 3.39 GiB | 2.31 |
+| 2,999 | 60 s | 6.71 GiB | 4.36 | 3.40 GiB | 4.29 |
+| 4,249 | 90 s | 10.59 GiB | 7.36 | 3.74 GiB | 7.03 |
+| 5,499 | 120 s | 14.71 GiB | 11.08 | 4.18 GiB | 9.79 |
+| 7,999 | 180 s | 25.23 GiB | 20.0 | 4.90 GiB | 17.4 |
+| 9,999 | 240 s, a whole 4-minute song | 36.04 GiB | 29.4 | 5.48 GiB | 25.7 |
 
-Vulkan on an 8 GB RTX 5070 Laptop used about 1 GiB more than CUDA for the
-same window: 6.0 GiB for the whole GPU, desktop included, at 1,785 positions.
-A real 180-second run on the Spark, whose longest example was 8,460 positions,
-peaked at 27.3 GiB against an estimate of 27.7. So a 16 GB GPU holds roughly a
-100-second opening, and whole 3-to-4-minute songs need about 25 to 36 GiB. A score-free example has no score
-tokens, so it is far shorter than the scored one for the same song. The
-review reports `ar_positions` (the longest prefix plus the longest example)
-and `estimated_ar_vram_gib`, interpolated from this table and grown with the
-square of the positions past it. `capabilities` publishes the same points under
-`lyrics.ar_vram`. Making whole songs fit 16 GB needs a memory-efficient
-attention backward in the fitter, which GGML does not provide on GPUs.
+Vulkan on an 8 GB RTX 5070 Laptop (process memory, desktop excluded): 4.4 GiB
+at 1,899 (8.0 s/step), 5.1 GiB at 5,499 (34.5 s), 5.9 GiB at 7,999 (57.5 s) and
+6.3 GiB at 9,999 (78 s). So whole 3-to-4-minute songs fit a 16 GB GPU, and an
+8 GB one. A score-free example has no score tokens, so it is far shorter than
+the scored one for the same song. The review reports `ar_positions` (the
+longest prefix plus the longest example) and `estimated_ar_vram_gib`,
+interpolated from this table and continued along its last segment past it.
+`capabilities` publishes the same points under `lyrics.ar_vram`.
+
+Padded rows of a shorter example now get exactly zero gradient: GGML's
+cross-entropy gradient assumes every label row sums to one, so the logits are
+multiplied by each row's 0/1 weight first (a padded and an exact-length run of
+the same example agree to 2e-6 on the CPU).
 
 The published sidecar records `instrumental: false` when any recording was
 prepared with lyrics, and its `prompts` list the vocal captions after the

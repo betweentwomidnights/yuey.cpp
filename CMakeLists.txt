@@ -245,6 +245,14 @@ if(YUE2_BUILD_TESTS)
     yue2_enable_test_assertions(yue2-ar-teacher-cache-test)
     add_test(NAME yue2-ar-teacher-cache-test COMMAND yue2-ar-teacher-cache-test)
 
+    # Row-blocked AR attention against dense on every backend device; with
+    # YUE2_AR_TEST_MODEL set it also compares the whole trainer.
+    add_executable(yue2-ar-attention-test tests/ar_attention_test.cpp)
+    target_include_directories(yue2-ar-attention-test PRIVATE src)
+    target_link_libraries(yue2-ar-attention-test PRIVATE yue2)
+    yue2_enable_test_assertions(yue2-ar-attention-test)
+    add_test(NAME yue2-ar-attention-test COMMAND yue2-ar-attention-test)
+
     add_executable(yue2-dora-norm-test tests/dora_norm_test.cpp)
     target_include_directories(yue2-dora-norm-test PRIVATE src)
     target_link_libraries(yue2-dora-norm-test PRIVATE ggml)

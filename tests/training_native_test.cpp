@@ -1137,11 +1137,12 @@ void lyrics_training() {
     };
     const auto window = estimate(1150, 750);
     assert(json::stringify(window.object.at("ar_positions")) == "1899");
-    assert(std::abs(std::strtod(window.object.at("estimated_ar_vram_gib").text.c_str(), nullptr) - 4.64) < 1e-9);
+    assert(std::abs(std::strtod(window.object.at("estimated_ar_vram_gib").text.c_str(), nullptr) - 3.39) < 1e-9);
     const auto song = estimate(4000, 6000);
-    assert(std::abs(std::strtod(song.object.at("estimated_ar_vram_gib").text.c_str(), nullptr) - 36.02) < 1e-9);
+    assert(std::abs(std::strtod(song.object.at("estimated_ar_vram_gib").text.c_str(), nullptr) - 5.48) < 1e-9);
     const auto past = estimate(9000, 11000);
-    assert(std::strtod(past.object.at("estimated_ar_vram_gib").text.c_str(), nullptr) > 36.02 * 3.9);
+    const double beyond = std::strtod(past.object.at("estimated_ar_vram_gib").text.c_str(), nullptr);
+    assert(beyond > 5.48 && beyond < 12);
 
     // Inventory: the sidecar's text with a BOM dropped, "\r\n" made "\n" and
     // the ends trimmed. An empty sidecar or none leaves a recording

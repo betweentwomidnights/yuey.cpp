@@ -87,7 +87,8 @@ int main(int argc, char **argv) {
                                                 "--retention-prefix",  "--retention-tokens"};
         const std::set<std::string> flags{"--predict-end", "--probe-only", "--instrumental",
                                           "--shuffle-samples", "--dora", "--group-samples",
-                                          "--prepare-teacher-only", "--teacher-online", "--dequantize-base"};
+                                          "--prepare-teacher-only", "--teacher-online", "--dequantize-base",
+                                          "--dense-attention"};
         const std::set<std::string> values{"--model",
                                            "--prefix",
                                            "--tokens",
@@ -115,7 +116,8 @@ int main(int argc, char **argv) {
                                            "--early-stop-patience",
                                            "--early-stop-min-steps", "--dataset", "--stop-file", "--eval-scope",
                                            "--teacher-cache", "--teacher-identity",
-                                           "--teacher-base-sha256", "--teacher-companion-sha256"};
+                                           "--teacher-base-sha256", "--teacher-companion-sha256",
+                                           "--attention-rows", "--logit-rows", "--layer-rows"};
         for (int i = 1; i < argc; ++i) {
             const std::string key = argv[i];
             if (key == "--help") {
@@ -144,6 +146,9 @@ int main(int argc, char **argv) {
                              " files (no --out) and exit. Host RAM then holds one teacher window.\n"
                              "[--teacher-online] computes each update's frozen teacher with an extra\n"
                              " common-model forward instead: no cache, bit-identical distributions.\n"
+                             "[--attention-rows N --logit-rows N --layer-rows N] row blocks for attention,\n"
+                             " the logits and the output/MLP graphs"
+                             " (0 or absent: automatic); [--dense-attention] the whole-sequence graphs.\n"
                              "[--probe-only] [--predict-end (only for genuine complete "
                              "sequences)]\n"
                              "Prefix preparation: --prefix-out NEW.i32 --tokenizer "
@@ -308,6 +313,13 @@ int main(int argc, char **argv) {
             throw std::runtime_error("--teacher-online needs a positive KL weight and no teacher cache");
         options.online_teacher = teacher_online;
         options.dequantize_base = args.count("--dequantize-base") != 0;
+        options.dense_attention = args.count("--dense-attention") != 0;
+        if (args.count("--attention-rows"))
+            options.attention_rows = static_cast<uint32_t>(std::stoul(args.at("--attention-rows")));
+        if (args.count("--logit-rows"))
+            options.logit_rows = static_cast<uint32_t>(std::stoul(args.at("--logit-rows")));
+        if (args.count("--layer-rows"))
+            options.layer_rows = static_cast<uint32_t>(std::stoul(args.at("--layer-rows")));
         yue2::detail::ArTeacherProvenance provenance;
         std::vector<std::string> teacher_paths;
         if (teacher_cached) {

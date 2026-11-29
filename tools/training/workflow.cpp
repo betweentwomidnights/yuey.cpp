@@ -57,11 +57,12 @@ const std::vector<std::string> request_settings{
 
 // Measured peak GPU memory of one AR fitter process against the positions in
 // its longest example (prefix plus frames): a DGX Spark (GB10, CUDA), Q4_K_M
-// base, DoRA rank 32, KL 0.2, one probe step on synthetic examples. Vulkan on
+// base, DoRA rank 32, KL 0.2, synthetic examples, attention and logits in row
+// blocks (dense attention needed 4.64 GiB at 1,899 and 36.02 at 9,999). Vulkan on
 // an 8 GB RTX 5070 Laptop used about 1 GiB more (6.0 GiB for the whole GPU at
 // 1,785 positions); a real 8,460-position run peaked at 27.3 GiB on CUDA.
 const std::vector<std::pair<long long, double>> ar_vram_points{
-    {1899, 4.64}, {2999, 6.70}, {4249, 10.58}, {5499, 14.70}, {7999, 25.21}, {9999, 36.02}};
+    {1899, 3.39}, {2999, 3.40}, {4249, 3.74}, {5499, 4.18}, {7999, 4.90}, {9999, 5.48}};
 
 std::string utf8(const fs::path & path) { return path.u8string(); }
 
@@ -144,19 +145,15 @@ long long teacher_bytes(const std::vector<json::Value> & eligible, const json::V
     return static_cast<long long>(train_rows(eligible).size()) * largest * teacher_row_bytes;
 }
 
-// Interpolated from ar_vram_points; past the last point it grows with the
-// square of the positions, as dense attention does.
+// Interpolated from ar_vram_points; past the last point it continues the last
+// segment's slope, as the blocked fitter's memory grows about linearly.
 double ar_vram_gib(long long positions) {
     const auto & p = ar_vram_points;
     if (positions <= p.front().first) return p.front().second;
-    for (std::size_t i = 1; i < p.size(); ++i) {
-        if (positions <= p[i].first) {
-            const double t = static_cast<double>(positions - p[i - 1].first) / static_cast<double>(p[i].first - p[i - 1].first);
-            return p[i - 1].second + t * (p[i].second - p[i - 1].second);
-        }
-    }
-    const double scale = static_cast<double>(positions) / static_cast<double>(p.back().first);
-    return p.back().second * scale * scale;
+    std::size_t i = 1;
+    while (i + 1 < p.size() && positions > p[i].first) ++i;
+    const double t = static_cast<double>(positions - p[i - 1].first) / static_cast<double>(p[i].first - p[i - 1].first);
+    return p[i - 1].second + t * (p[i].second - p[i - 1].second);
 }
 
 #ifdef _WIN32
@@ -636,7 +633,8 @@ json::Value capabilities(const std::optional<fs::path> & runtime) {
     lyrics.object["ar_seconds"] = length;
     auto vram = json::object();
     vram.object["measured"] = json::from_string(
-        "Peak GPU memory of one AR fitter process: CUDA (DGX Spark GB10), Q4_K_M base, DoRA rank 32, KL 0.2. "
+        "Peak GPU memory of one AR fitter process with attention and logits in row blocks: CUDA (DGX Spark GB10), "
+        "Q4_K_M base, DoRA rank 32, KL 0.2. Vulkan on an 8 GB RTX 5070 Laptop: 5.8 GiB at 7,999, 6.3 GiB at 9,999. "
         "Vulkan used about 1 GiB more at 1,785 positions. A 30-second window with lyrics and its score is "
         "about 1,800-2,000 positions; a whole 3-4 minute song with its full score about 8,000-10,000.");
     auto points = json::array();
