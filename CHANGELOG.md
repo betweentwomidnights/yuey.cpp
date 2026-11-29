@@ -1,6 +1,6 @@
 # changelog
 
-## unreleased
+## v0.3.6
 
 **a stray opening meter no longer refuses a training score.** the
 transcriber often reports a meter such as 1/8 for the first fraction of a
