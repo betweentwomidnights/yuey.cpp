@@ -29,6 +29,14 @@ nothing changes for a run without the setting: only `true` is recorded, and
 lyrics sidecars are otherwise ignored. see
 [lyrics](docs/training.md#lyrics).
 
+**trained captions drop "Instrumental music."** every instrumental training
+window was captioned `"<trigger>. Instrumental music. <style>."`. the phrase
+made no audible difference, and the `--instrumental` score and prefix already
+mark the window as instrumental, so it is now captioned `"<trigger>. <style>."`,
+like a vocal window. a published style's dice prompts lose the phrase too,
+since they are its training captions. windows a run prepared before this
+change keep their captions, so a run resumed across it can hold both forms.
+
 ## v0.3.5
 
 **`yue2-lora-convert` imports a LoRA trained somewhere else.** the only

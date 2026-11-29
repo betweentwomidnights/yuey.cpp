@@ -162,12 +162,12 @@ the same as leaving the key out. Run settings record only `"none"`, so every
 earlier run keeps its settings and hashes, and a run cannot switch after
 creation.
 
-Data preparation is the same for both choices. Every window is still captioned
-`"<trigger>. Instrumental music. <style>."` and its score and prefix are still
-built with `--instrumental`, so the trained prefix is exactly what an
-`instrumental: true` request sends. That keeps the two kinds of style directly
-comparable on one dataset. A dataset with vocals is prepared with its lyrics
-instead; see [Lyrics](#lyrics).
+Data preparation is the same for both choices. Every window is captioned
+`"<trigger>. <style>."`, where the style is the sidecar's caption without its
+tempo and key, and its score and prefix are built with `--instrumental`, so the
+trained prefix is exactly what an `instrumental: true` request sends. That
+keeps the two kinds of style directly comparable on one dataset. A dataset with
+vocals is prepared with its lyrics instead; see [Lyrics](#lyrics).
 
 How the style was trained decides how it renders (see
 [server](server.md#trained-styles)): a companion style takes only instrumental

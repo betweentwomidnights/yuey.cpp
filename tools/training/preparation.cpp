@@ -447,7 +447,11 @@ void prepare_scores(const fs::path & config_path) {
             record = make({{"identity", identity}, {"source", member(source, "path")}, {"track", S(name)},
                 {"source_sha256", member(source, "sha256")}, {"split", member(source, "split")}, {"frames", I(frames)},
                 {"start_frame", I(start)}, {"directory", P(folder)}, {"bpm", F(metadata.bpm)}, {"key", S(metadata.key)},
-                {"caption", S(vocal ? trigger + ". " + style + "." : trigger + ". Instrumental music. " + style + ".")},
+                // The trigger and the sidecar's style, for instrumental and vocal
+                // windows alike. An "Instrumental music." phrase used to sit
+                // between them; the --instrumental score and prefix already say
+                // that, and in listening it changed nothing.
+                {"caption", S(style.empty() ? trigger + "." : trigger + ". " + style + ".")},
                 {"caption_policy", S("Sidecar style preserved; BPM/key encoded in score from absolute note timing and pitches")},
                 {"predict_end", B(false)}, {"eligible", B(false)}});
             if (vocal) record.object["vocal"] = B(true);

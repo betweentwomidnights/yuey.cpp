@@ -987,7 +987,7 @@ fs::path finished_run(const fs::path & root, const std::string & id, const std::
           ",\"models\":{\"companion\":" + json::quote((root / "companion.gguf").u8string()) + "}}");
     write(run / "request.json", "{\"id\":" + json::quote(id) + "}");
     write(run / "state.json", "{\"name\":" + json::quote(id) + ",\"settings\":" + settings + ",\"ar_selection\":" + ar + ",\"nar_selection\":" + nar + "}");
-    write(run / "data" / "lora" / "prompts.json", R"({"dice":{"instrumental":["t. Instrumental music. Math rock."]}})");
+    write(run / "data" / "lora" / "prompts.json", R"({"dice":{"instrumental":["t. Math rock."]}})");
     return run;
 }
 
