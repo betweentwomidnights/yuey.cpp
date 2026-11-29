@@ -166,14 +166,128 @@ Data preparation is the same for both choices. Every window is still captioned
 `"<trigger>. Instrumental music. <style>."` and its score and prefix are still
 built with `--instrumental`, so the trained prefix is exactly what an
 `instrumental: true` request sends. That keeps the two kinds of style directly
-comparable on one dataset. A dataset with vocals and lyrics needs a lyrics-aware
-preparation that does not exist yet.
+comparable on one dataset. A dataset with vocals is prepared with its lyrics
+instead; see [Lyrics](#lyrics).
 
 How the style was trained decides how it renders (see
 [server](server.md#trained-styles)): a companion style takes only instrumental
 requests, with the companion stacked first; a style without one takes ordinary
 requests, lyrics included. Whether the bare-base style stops singing by itself
 depends on the dataset and is not guaranteed.
+
+## Lyrics
+
+`"lyrics": true` (it requires `"companion": "none"`) prepares a dataset that
+has vocals. Put each recording's lyrics beside it as `<stem>.lyrics.txt`:
+`song.wav`, `song.txt` (the caption) and `song.lyrics.txt`. Write them the way
+a lyrics request sends them, with section tags on their own lines:
+
+```text
+[Verse 1]
+first line
+second line
+
+[Chorus]
+...
+```
+
+The trainer drops a UTF-8 BOM, turns `\r\n` into `\n` and trims the ends.
+Nothing else changes: tags are not checked or rewritten, and lyrics without
+tags are used as they are. A recording without a sidecar, or with an empty one,
+is prepared as instrumental music exactly as before, so one dataset can mix
+both. Without the setting, lyrics sidecars are ignored. The sidecar's SHA-256
+is part of each vocal window's identity, so editing lyrics after preparation
+needs a new run, like editing a caption.
+
+Inference plans a whole song from its full lyrics and renders it from the
+start, and ostris/ai-toolkit trains YuE2 the same way: the full lyrics, style
+and score form the prefix and the AR loss runs from the song's first codec
+token. A lyrics run trains AR the same way, from each vocal song's start, for
+as much of the song as `ar_seconds` asks:
+
+- **AR** trains each vocal recording on its opening segment, twice. The
+  segment is its first window by default, or its first `ar_seconds` (the whole
+  song when that is longer than the song). Both prefixes are the ones a lyrics
+  request sends: the instruction, `[Tags]` with the caption
+  `"<trigger>. <style>."`, and `[Lyrics]` with the full lyrics. One then
+  carries the segment's score (`symbolic_mode` full, the server default for
+  lyrics); the other has none (`symbolic_mode` off, ai-toolkit's
+  `abc_dropout`). A score shorter than the song stops where the segment stops,
+  where a planned score would continue. A recording's later windows would pair
+  the full lyrics with audio from the middle of the song, so AR does not train
+  on them.
+- **NAR** trains on every window, each conditioned on the same full-lyrics
+  prefix with that window's score, like ai-toolkit's random NAR window.
+- **Instrumental recordings** in the same run keep every window for both
+  experts, captioned and prefixed as instrumental music.
+
+A vocal score keeps its vocal lane (`yue2-score` runs without
+`--instrumental`). Preparation writes the windows to `data/dataset.json` as
+usual and the AR examples to `data/ar-dataset.json`, which the AR fit, its
+teacher cache and the review estimates read. The score-free example needs no
+transcription, so it is prepared even when the opening segment's score is
+refused (the normalizer refuses a meter change, for example) or the scored
+example exceeds the fitter's 24576 positions. Then only the score-free example
+trains, and its `score_error` says why. A recording left with neither is listed
+under `excluded_recordings` in `ar-dataset.json` with the reason. In every case
+the recording's usable windows still train NAR. A run whose training or
+validation split is left with no AR example is refused.
+
+A dozen songs give two dozen AR examples whatever their length. Lower
+`ar_steps` for a dataset that small; the heldout selection still chooses the
+step. The review reports `ar_train_examples` and `ar_validation_examples` beside
+the NAR window counts.
+
+### AR length and VRAM
+
+`ar_seconds` (a lyrics-run setting, from `window_seconds` to 600; recorded only
+when given) sets how much of each vocal song's start AR trains on. With the
+default 30-second window, an example is the prefix (lyrics usually 300 to 700
+tokens, plus the window's score) and 750 frames: about as much as an
+instrumental window, which fits an 8 GB GPU. A longer segment is transcribed
+and scored once, as one piece. A song shorter than `ar_seconds` trains whole,
+padded to the run's longest example: its padding gets zero label and teacher
+rows and the loss averages over its real frames only, so a padded example's
+loss equals its unpadded loss (checked on CUDA to 6.7e-6 at 500 of 750 frames).
+A run with `ar_seconds` counts AR updates directly (`training.steps` in
+`ar-job.json`), since a token budget in window lengths no longer says how many.
+
+**Longer is VRAM-heavy.** The AR fitter's attention is dense, so its memory
+grows with the square of the positions in the longest example: the prefix (a
+full-song score is several thousand tokens) plus 25 frames per second. Measured
+peak GPU memory of one fitter process (CUDA on a DGX Spark GB10, Q4_K_M base,
+DoRA rank 32, KL 0.2, one step on synthetic examples):
+
+| Positions | About | Peak VRAM |
+| ---: | --- | ---: |
+| 1,899 | 30 s with lyrics and its score | 4.6 GiB |
+| 2,999 | 60 s | 6.7 GiB |
+| 4,249 | 90 s | 10.6 GiB |
+| 5,499 | 120 s | 14.7 GiB |
+| 7,999 | 180 s | 25.2 GiB |
+| 9,999 | 240 s, a whole 4-minute song | 36.0 GiB |
+
+Vulkan on an 8 GB RTX 5070 Laptop used about 1 GiB more than CUDA for the
+same window: 6.0 GiB for the whole GPU, desktop included, at 1,785 positions.
+A real 180-second run on the Spark, whose longest example was 8,460 positions,
+peaked at 27.3 GiB against an estimate of 27.7. So a 16 GB GPU holds roughly a
+100-second opening, and whole 3-to-4-minute songs need about 25 to 36 GiB. A score-free example has no score
+tokens, so it is far shorter than the scored one for the same song. The
+review reports `ar_positions` (the longest prefix plus the longest example)
+and `estimated_ar_vram_gib`, interpolated from this table and grown with the
+square of the positions past it. `capabilities` publishes the same points under
+`lyrics.ar_vram`. Making whole songs fit 16 GB needs a memory-efficient
+attention backward in the fitter, which GGML does not provide on GPUs.
+
+The published sidecar records `instrumental: false` when any recording was
+prepared with lyrics, and its `prompts` list the vocal captions after the
+instrumental ones (`prompts.json` keeps them apart as `dice.vocal` and
+`dice.instrumental`). `capabilities` lists `lyrics` among `request_settings`
+and describes it under `lyrics`:
+`{"sidecar": ".lyrics.txt", "requires_companion": "none", "ar_examples": "song-start", ...}`,
+with `ar_seconds` (`default`, `minimum`, `maximum`, `vram_heavy: true`) and the
+`ar_vram` table. In the web UI it is **Lyrics · Train with lyrics sidecars**,
+which also chooses no companion, and **AR length from song start**.
 
 ## Run ownership, stopping and publication
 
@@ -205,7 +319,7 @@ sidecar unchanged under `training`:
 
 | Field | Shape | Meaning |
 | --- | --- | --- |
-| `instrumental` | bool | The windows were prepared as instrumental music. `true` for every current recipe, with or without a companion. |
+| `instrumental` | bool | The windows were prepared as instrumental music. `true` unless a [lyrics](#lyrics) run prepared at least one recording with its lyrics. |
 | `companion` | object or `null` | `{name, path, sha256, strength: 1, order: "before-style"}`: the frozen adapter a renderer must stack before the style, which also restricts the style to instrumental requests. `null` for a style trained without one. The key is always written. |
 
 A client deciding whether to lock its instrumental toggle should key on
@@ -355,7 +469,7 @@ with its own log, and can be run by hand:
 
 | Stage | Command |
 | --- | --- |
-| Settings, inventory, review | `settings --request FILE`, `inventory --dataset DIR --window-seconds N --seed N`, `review --run RUN`, `capabilities [--runtime FILE]` |
+| Settings, inventory, review | `settings --request FILE`, `inventory --dataset DIR --window-seconds N --seed N [--lyrics]`, `review --run RUN`, `capabilities [--runtime FILE]` |
 | Preparation | `prepare-semantic` and `prepare-scores --config RUN/ar-job.json`; `prepare-targets --dataset RUN/data/dataset.json --vae VAE --binary yue2-vae-encode --out RUN/vae-targets`; `prepare-conditioning --config RUN/ar-job.json --targets RUN/vae-targets/index.json --ar-adapter AR --binary yue2-train --out RUN/nar-conditioning [--storage rolling\|resident]` |
 | Fitting | `fit-ar --config RUN/ar-job.json --family lora\|dora --phase probe\|fit\|post-probe\|select`; `fit-nar --config RUN/nar-job.json --phase ...`, each with `[--segment native-N] [--prune-checkpoints] [--resume STATE]` |
 | Publication | `publish --run RUN`, `release-caches --run RUN` |

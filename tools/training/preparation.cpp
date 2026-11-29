@@ -8,6 +8,7 @@
 #include "training/workflow.h"
 #include "yue2/audio.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -255,6 +256,73 @@ void prepare_semantic(const fs::path & config_path) {
     save(out / "preparation-progress.json", make({{"stage", S("semantic-complete")}, {"current", count}, {"total", count}}));
 }
 
+json::Value song_start_dataset(const json::Value & rows, const json::Value & ar_seconds, const json::Value & tools) {
+    // Inference plans a whole song from its full lyrics and renders it from
+    // the start, so a vocal recording's AR examples are its opening window,
+    // once with that window's score and once without one. Its later windows
+    // would pair the full lyrics with audio from the middle of the song, so
+    // only NAR uses them. Instrumental recordings keep every window.
+    // When an opening window's score was refused, or the scored example is
+    // longer than the fitter holds, only the score-free example trains (its
+    // score_error says why). A recording with neither is listed with the
+    // reason and still trains NAR on every usable window.
+    auto output = json::array(), excluded = json::array();
+    const auto exclude = [&](const json::Value & row, const std::string & reason) {
+        excluded.array.push_back(make({{"track", member(row, "track")}, {"source_sha256", member(row, "source_sha256")},
+                                       {"split", member(row, "split")}, {"reason", S(reason)}}));
+    };
+    for (const auto & row : rows.array) {
+        if (!truthy(get(row, "vocal", B(false)))) {
+            output.array.push_back(row);
+            continue;
+        }
+        if (integer(member(row, "start_frame")) != 0) continue;
+        // The AR fitter holds at most 24576 positions (the generation context).
+        const auto fits = [&](const char * key) { return integer(member(row, key)) + integer(member(row, "frames")) - 1 <= max_ar_positions; };
+        const std::vector<std::string> noscore{"noscore_prefix", "noscore_prefix_sha256", "noscore_prefix_tokens", "noscore_codes", "noscore_codes_sha256"};
+        std::string missing;
+        if (!truthy(member(row, "eligible"))) {
+            missing = "Opening window has no eligible score: " + get(row, "error", S("unknown")).text;
+        } else if (!fits("prefix_tokens")) {
+            missing = "Lyrics and score are too long for one " + json::stringify(ar_seconds) + "-second AR example";
+        } else {
+            auto scored = row;
+            scored.object["score_conditioning"] = S("full");
+            for (const auto & key : noscore) scored.object.erase(key);
+            output.array.push_back(scored);
+        }
+        if (!row.find("noscore_prefix") || !fits("noscore_prefix_tokens")) {
+            exclude(row, missing.empty() ? "Lyrics are too long for one " + json::stringify(ar_seconds) + "-second AR example" : missing);
+            continue;
+        }
+        auto plain = row;
+        plain.object["score_conditioning"] = S("none");
+        plain.object["eligible"] = B(true);
+        plain.object["prefix"] = member(row, "noscore_prefix");
+        plain.object["prefix_sha256"] = member(row, "noscore_prefix_sha256");
+        plain.object["prefix_tokens"] = member(row, "noscore_prefix_tokens");
+        plain.object["codes"] = member(row, "noscore_codes");
+        plain.object["codes_sha256"] = member(row, "noscore_codes_sha256");
+        for (const auto & key : noscore) plain.object.erase(key);
+        for (const char * key : {"score", "score_sha256", "score_stats", "sparse_score", "error"}) plain.object.erase(key);
+        // Only the score-free example: the reason the scored one is missing.
+        if (!missing.empty()) plain.object["score_error"] = S(missing);
+        output.array.push_back(plain);
+    }
+    for (const char * split : {"train", "validation"}) {
+        const bool any = std::any_of(output.array.begin(), output.array.end(), [&](const json::Value & row) {
+            return text(row, "split") == split && truthy(member(row, "eligible"));
+        });
+        if (!any) throw std::invalid_argument(std::string("No recording in ") + split + " has a usable AR example; a vocal recording trains AR on its opening window");
+    }
+    // "frames" is the longest example: the fitter pads shorter ones to it.
+    long long frames = 0;
+    for (const auto & row : output.array) if (truthy(member(row, "eligible"))) frames = std::max(frames, integer(member(row, "frames")));
+    return make({{"format", S("yue2-ar-prepared-dataset-v1")}, {"completed", B(true)}, {"frames", I(frames)}, {"ar_seconds", ar_seconds},
+        {"tools", tools}, {"rows", output}, {"ar_examples", S("song-start")}, {"excluded_recordings", excluded},
+        {"manual_note_accuracy_verified", B(false)}});
+}
+
 void prepare_scores(const fs::path & config_path) {
     const auto config = load_config(config_path);
     const auto out = from_utf8(text(config, "output"));
@@ -262,9 +330,8 @@ void prepare_scores(const fs::path & config_path) {
     const auto index = read_json(out / "semantic-index.json");
     if (!truthy(member(index, "completed"))) throw std::invalid_argument("Semantic preparation is incomplete");
     const auto & preparation = member(config, "preparation");
-    const auto seconds_value = member(preparation, "window_seconds");
-    const double seconds = number(seconds_value);
-    const long long frames = round_half_even(seconds * 25);
+    const auto preparation_seconds = member(preparation, "window_seconds");
+    const long long window_frames = round_half_even(number(preparation_seconds) * 25);
     const auto root = from_utf8(text(config, "workspace"));
     const auto binary = from_utf8(text(config, "bin"));
     const auto & models = member(config, "models");
@@ -296,30 +363,68 @@ void prepare_scores(const fs::path & config_path) {
     const auto device = device_of(config);
     const auto urls = get(config, "inference_urls", json::array());
     const auto stop_file = config_stop_file(config);
+    // A lyrics run prepares a recording that has lyrics as vocal music: its
+    // score keeps the vocal lane and its prefix is the exact one a lyrics
+    // request sends (style, full lyrics, score). The rest stay instrumental.
+    const bool lyrics_run = truthy(get(preparation, "lyrics", B(false)));
 
-    struct Planned { const json::Value * source; CaptionMetadata metadata; long long start; };
+    // ar_seconds longer than the window gives each vocal recording one more
+    // segment: its first ar_seconds (or the whole song when shorter), scored
+    // and prefixed like a window, for AR only. Windows stay NAR's.
+    const long long ar_frames = round_half_even(number(get(preparation, "ar_seconds", preparation_seconds)) * 25);
+    struct Planned { const json::Value * source; CaptionMetadata metadata; long long start, frames; bool opening; };
     std::vector<Planned> planned;
+    std::vector<std::pair<const json::Value *, CaptionMetadata>> openings;
     for (const auto & source : member(index, "rows").array) {
         const auto metadata = caption_metadata(text(source, "caption"));
         const auto real_frames = std::min(integer(member(source, "frames")),
                                           static_cast<long long>(std::floor(number(member(source, "seconds")) * 25)));
-        for (const auto start : window_starts(real_frames, frames, metadata.bpm)) planned.push_back({&source, metadata, start});
+        for (const auto start : window_starts(real_frames, window_frames, metadata.bpm)) planned.push_back({&source, metadata, start, window_frames, false});
+        const auto length = std::min(ar_frames, real_frames);
+        if (lyrics_run && source.find("lyrics") && length > window_frames) openings.push_back({&source, metadata});
+    }
+    const auto windows = planned.size();
+    for (const auto & [source, metadata] : openings) {
+        const auto real_frames = std::min(integer(member(*source, "frames")),
+                                          static_cast<long long>(std::floor(number(member(*source, "seconds")) * 25)));
+        planned.push_back({source, metadata, 0, std::min(ar_frames, real_frames), true});
     }
     SourceAudio decoded;
-    auto rows = json::array();
+    auto rows = json::array(), opened = json::array();
     for (std::size_t number_index = 0; number_index < planned.size(); ++number_index) {
         if (stop_requested(stop_file)) return;
-        const auto & [source_pointer, metadata, start] = planned[number_index];
+        const auto & [source_pointer, metadata, start, frames, opening] = planned[number_index];
         const auto & source = *source_pointer;
+        const double seconds = static_cast<double>(frames) / 25;
+        const auto seconds_value = opening ? F(seconds) : preparation_seconds;
         const auto path = from_utf8(text(source, "path"));
         const auto name = path.filename().u8string();
         if (digest(with_suffix(path, ".txt")) != text(source, "caption_sha256")) throw std::invalid_argument("Caption changed: " + name);
+        const bool vocal = lyrics_run && source.find("lyrics");
+        if (vocal && digest(from_utf8(text(source, "lyrics_path"))) != text(source, "lyrics_sha256")) {
+            throw std::invalid_argument("Lyrics changed: " + name);
+        }
         const auto folder = out / from_utf8(example_directory) / with_frames(text(source, "sha256"), start, frames);
         fs::create_directories(folder);
         const auto record_path = folder / "example.json";
-        const auto identity = make({{"source_sha256", member(source, "sha256")}, {"caption_sha256", member(source, "caption_sha256")},
+        auto identity = make({{"source_sha256", member(source, "sha256")}, {"caption_sha256", member(source, "caption_sha256")},
             {"semantic_sha256", member(source, "codes_sha256")}, {"start_frame", I(start)}, {"frames", I(frames)},
             {"tools", tool_identity}, {"trigger", S(trigger)}});
+        // Instrumental windows keep the identity they always had.
+        if (vocal) identity.object["lyrics_sha256"] = member(source, "lyrics_sha256");
+        if (opening) identity.object["opening"] = B(true);
+        // The lyrics exactly as a request carries them: the prefix tool reads
+        // these bytes into the [Lyrics] field verbatim, so they are written as
+        // bytes, with "\n" line ends on every platform.
+        const auto words = folder / "lyrics.txt";
+        const auto keep_lyrics = [&]() {
+            const auto sung = text(source, "lyrics");
+            if (fs::exists(words)) {
+                if (read_bytes(words) != sung) throw std::invalid_argument("Prepared lyrics changed");
+            } else {
+                std::ofstream(words, std::ios::binary).write(sung.data(), static_cast<std::streamsize>(sung.size()));
+            }
+        };
         save(out / "preparation-progress.json", make({{"stage", S("scores")}, {"current", I(static_cast<long long>(number_index))},
             {"total", I(static_cast<long long>(planned.size()))}, {"track", S(name)}, {"start_frame", I(start)}}));
         json::Value record;
@@ -329,7 +434,8 @@ void prepare_scores(const fs::path & config_path) {
                 throw std::invalid_argument("Prepared example identity differs: " + python_path(folder));
             }
             if (truthy(member(record, "eligible"))) {
-                for (const std::string key : {"prefix", "codes", "score"}) {
+                for (const std::string key : {"prefix", "codes", "score", "lyrics_file"}) {
+                    if (key == "lyrics_file" && !record.find("lyrics_file")) continue;
                     if (digest(from_utf8(text(record, key.c_str()))) != text(record, (key + "_sha256").c_str())) {
                         throw std::invalid_argument("Prepared example changed");
                     }
@@ -341,9 +447,11 @@ void prepare_scores(const fs::path & config_path) {
             record = make({{"identity", identity}, {"source", member(source, "path")}, {"track", S(name)},
                 {"source_sha256", member(source, "sha256")}, {"split", member(source, "split")}, {"frames", I(frames)},
                 {"start_frame", I(start)}, {"directory", P(folder)}, {"bpm", F(metadata.bpm)}, {"key", S(metadata.key)},
-                {"caption", S(trigger + ". Instrumental music. " + style + ".")},
+                {"caption", S(vocal ? trigger + ". " + style + "." : trigger + ". Instrumental music. " + style + ".")},
                 {"caption_policy", S("Sidecar style preserved; BPM/key encoded in score from absolute note timing and pitches")},
                 {"predict_end", B(false)}, {"eligible", B(false)}});
+            if (vocal) record.object["vocal"] = B(true);
+            if (opening) record.object["opening"] = B(true);
             const auto all_codes = read_i32(from_utf8(text(source, "codes")));
             if (start + frames > static_cast<long long>(all_codes.size())) throw std::invalid_argument("Source code window out of bounds");
             const std::vector<std::int32_t> codes(all_codes.begin() + start, all_codes.begin() + start + frames);
@@ -384,14 +492,26 @@ void prepare_scores(const fs::path & config_path) {
                 write_text(normalized, abc);
                 const auto used = folder / "used.abc";
                 if (!fs::exists(used)) {
-                    execute({python_path(score_tool), "--input", python_path(normalized), "--output", python_path(used), "--instrumental",
-                             "--midi-dir", python_path(folder / "midi")}, folder / "score-validation.log", root, json::array());
+                    // A vocal score keeps its vocal lane; an instrumental one
+                    // moves it to the instruments, as an instrumental request does.
+                    std::vector<std::string> validate{python_path(score_tool), "--input", python_path(normalized), "--output", python_path(used)};
+                    if (!vocal) validate.push_back("--instrumental");
+                    for (const auto & value : {std::string("--midi-dir"), python_path(folder / "midi")}) validate.push_back(value);
+                    execute(validate, folder / "score-validation.log", root, json::array());
                 }
+                if (vocal) keep_lyrics();
                 const auto prefix = folder / "prefix.i32";
                 if (!fs::exists(prefix)) {
-                    execute({python_path(prefix_tool), "--prefix-out", python_path(prefix), "--tokenizer", text(models, "tokenizer"),
-                             "--abc", python_path(used), "--instrumental", "--prompt", text(record, "caption")},
-                            folder / "prefix.log", root, json::array());
+                    std::vector<std::string> command{python_path(prefix_tool), "--prefix-out", python_path(prefix), "--tokenizer",
+                                                     text(models, "tokenizer"), "--abc", python_path(used)};
+                    if (vocal) {
+                        for (const auto & value : {std::string("--prompt"), text(record, "caption"), std::string("--lyrics-file"), python_path(words)}) {
+                            command.push_back(value);
+                        }
+                    } else {
+                        for (const auto & value : {std::string("--instrumental"), std::string("--prompt"), text(record, "caption")}) command.push_back(value);
+                    }
+                    execute(command, folder / "prefix.log", root, json::array());
                 }
                 const bool sparse = integer(stats.object.at("retained_monophonic_notes")) < 8;
                 record.object["eligible"] = B(true);
@@ -404,6 +524,10 @@ void prepare_scores(const fs::path & config_path) {
                 record.object["prefix_tokens"] = I(static_cast<long long>(fs::file_size(prefix) / 4));
                 record.object["score_stats"] = stats;
                 record.object["sparse_score"] = B(sparse);
+                if (vocal) {
+                    record.object["lyrics_file"] = P(words);
+                    record.object["lyrics_file_sha256"] = S(digest(words));
+                }
             } catch (const std::invalid_argument & error) {
                 record.object["error"] = S(error.what());
             } catch (const std::runtime_error & error) {
@@ -411,9 +535,40 @@ void prepare_scores(const fs::path & config_path) {
             }
             save(record_path, record);
         }
-        rows.array.push_back(record);
-        save(out / from_utf8(dataset_name), make({{"format", S("yue2-ar-prepared-dataset-v1")},
-            {"completed", B(number_index + 1 == planned.size())}, {"frames", I(frames)}, {"window_seconds", seconds_value},
+        // A vocal song's opening window also trains AR without a score, as a
+        // symbolic_mode "off" request sends it (ai-toolkit's ABC dropout). It
+        // needs no transcription, so it exists even when the score was refused.
+        const bool has_opening = std::any_of(openings.begin(), openings.end(), [&](const auto & entry) { return entry.first == &source; });
+        if (vocal && start == 0 && opening == has_opening) {
+            const auto plain = folder / "prefix-noscore.i32", code_path = folder / "codes.i32";
+            if (record.find("noscore_codes")) {
+                for (const auto & [file, key] : {std::make_pair(plain, "noscore_prefix_sha256"), std::make_pair(code_path, "noscore_codes_sha256")}) {
+                    if (digest(file) != text(record, key)) throw std::invalid_argument("Prepared example changed");
+                }
+            } else {
+                keep_lyrics();
+                if (!fs::exists(plain)) {
+                    execute({python_path(prefix_tool), "--prefix-out", python_path(plain), "--tokenizer", text(models, "tokenizer"),
+                             "--prompt", text(record, "caption"), "--lyrics-file", python_path(words)},
+                            folder / "prefix-noscore.log", root, json::array());
+                }
+                record.object["lyrics_file"] = P(words);
+                record.object["lyrics_file_sha256"] = S(digest(words));
+                record.object["noscore_prefix"] = P(plain);
+                record.object["noscore_prefix_sha256"] = S(digest(plain));
+                record.object["noscore_prefix_tokens"] = I(static_cast<long long>(fs::file_size(plain) / 4));
+                record.object["noscore_codes"] = P(code_path);
+                record.object["noscore_codes_sha256"] = S(digest(code_path));
+                save(record_path, record);
+            }
+        }
+        if (opening) {
+            opened.array.push_back(record);
+        } else {
+            rows.array.push_back(record);
+        }
+        if (!opening) save(out / from_utf8(dataset_name), make({{"format", S("yue2-ar-prepared-dataset-v1")},
+            {"completed", B(number_index + 1 == windows)}, {"frames", I(frames)}, {"window_seconds", seconds_value},
             {"tools", tool_identity}, {"rows", rows}, {"manual_note_accuracy_verified", B(false)}}));
         const auto * tokens = record.find("prefix_tokens");
         std::cout << "SCORE " << number_index + 1 << " " << planned.size() << " " << name << " " << start << " "
@@ -427,6 +582,18 @@ void prepare_scores(const fs::path & config_path) {
             if (text(row, "split") == split && truthy(member(row, "eligible"))) actual.insert(text(row, "source_sha256"));
         }
         if (actual != expected) throw std::invalid_argument(std::string("At least one whole recording has no eligible score in ") + split);
+    }
+    if (lyrics_run) {
+        // A vocal recording with an opening segment trains AR on it instead
+        // of its first window.
+        std::set<std::string> long_opening;
+        for (const auto & row : opened.array) long_opening.insert(text(row, "source_sha256"));
+        auto examples = json::array();
+        for (const auto & row : rows.array) {
+            if (!truthy(get(row, "vocal", B(false))) || !long_opening.count(text(row, "source_sha256"))) examples.array.push_back(row);
+        }
+        for (const auto & row : opened.array) examples.array.push_back(row);
+        save(from_utf8(text(config, "ar_dataset")), song_start_dataset(examples, get(preparation, "ar_seconds", preparation_seconds), tool_identity));
     }
     const auto count = I(static_cast<long long>(rows.array.size()));
     save(out / "preparation-progress.json", make({{"stage", S("scores-complete")}, {"current", count}, {"total", count}}));

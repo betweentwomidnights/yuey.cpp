@@ -95,8 +95,19 @@ json::Value publish(const fs::path & run_path) {
         }
     }
     const auto prompts = read_json(run / "data" / text(settings, "family") / "prompts.json");
-    // "instrumental" says how the windows were prepared: every recipe so far
-    // captions, scores and prefixes them as instrumental music. "companion" is
+    // "instrumental" says how the windows were prepared: as instrumental music,
+    // unless a lyrics run prepared at least one recording with its lyrics.
+    // "prompts" are the training captions, vocal ones after instrumental ones.
+    bool vocal = false;
+    if (fs::exists(run / "data" / "ar-dataset.json")) {
+        const auto manifest = read_json(run / "data" / "ar-dataset.json");
+        for (const auto & row : member(manifest, "rows").array) vocal = vocal || truthy(get(row, "vocal", B(false)));
+    }
+    auto dice_prompts = member(member(prompts, "dice"), "instrumental");
+    if (const auto * sung = member(prompts, "dice").find("vocal")) {
+        for (const auto & prompt : sung->array) dice_prompts.array.push_back(prompt);
+    }
+    // "companion" is
     // the frozen adapter a renderer must stack before the style, or null when
     // the style was trained against the bare base. Only a style with a
     // companion is restricted to instrumental requests.
@@ -107,8 +118,8 @@ json::Value publish(const fs::path & run_path) {
                                  {"sha256", S(digest(from_utf8(companion)))}, {"strength", I(1)}, {"order", S("before-style")}});
     }
     auto result = make({{"format", S("yue2-trained-style-v1")}, {"name", member(state, "name")}, {"run", P(run)}, {"adapter", P(target)},
-        {"sha256", S(digest(temporary))}, {"trigger", member(settings, "trigger")}, {"instrumental", B(true)},
-        {"prompts", member(member(prompts, "dice"), "instrumental")}, {"base_sha256", S(base)},
+        {"sha256", S(digest(temporary))}, {"trigger", member(settings, "trigger")}, {"instrumental", B(!vocal)},
+        {"prompts", dice_prompts}, {"base_sha256", S(base)},
         {"ar_sha256", member(ar_record, "adapter_sha256")}, {"nar_sha256", member(nar_record, "adapter_sha256")},
         {"companion", companion_record},
         {"settings", settings}, {"selection", S("Recording-balanced heldout semantic CE and flow MSE; user publishes after review")}});

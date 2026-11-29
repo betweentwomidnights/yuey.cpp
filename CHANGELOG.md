@@ -1,5 +1,34 @@
 # changelog
 
+## unreleased
+
+**a style can train on recordings with vocals.** a run created with
+`"lyrics": true` (it needs `"companion": "none"`; in the trainer,
+**Lyrics · Train with lyrics sidecars**) reads each recording's lyrics from
+`<stem>.lyrics.txt` beside it, written as a lyrics request sends them, with
+`[Verse]`/`[Chorus]` tags on their own lines. a vocal recording's windows are
+captioned `"<trigger>. <style>."`, keep the score's vocal lane, and carry the
+prefix a lyrics request sends: the style, the full lyrics, then the window's
+score. inference plans and renders a whole song from its full lyrics, so AR
+trains each vocal song from its start, once with the segment's score and once
+without one (`symbolic_mode` off, like ai-toolkit's ABC dropout). NAR still
+trains on every window. by default the segment is the first window, which fits
+an 8 GB GPU. `"ar_seconds"` (up to 600) lengthens it, up to the whole song;
+songs shorter than that train whole, padded, with the padding left out of the
+loss. it is VRAM-heavy: the fitter's attention is dense, and measured peaks run
+from 4.6 GiB for a 30-second example to 14.7 GiB at 120 seconds and 36 GiB for
+a whole 4-minute song. a run's review reports `ar_positions` and
+`estimated_ar_vram_gib`, and `capabilities` publishes the measured table. the
+AR fitter now holds up to 24576 positions and 15000 frames. recordings without lyrics stay instrumental, so
+one dataset can mix both. when an opening window's score is refused, the song
+still trains AR on the score-free example, whose `score_error` says why; its
+usable windows still train NAR. the published sidecar says `instrumental: false`, and its prompts add
+the vocal captions. `capabilities` lists `lyrics` in `request_settings` and
+describes it under `lyrics`, so a supervisor such as gary4local can detect it.
+nothing changes for a run without the setting: only `true` is recorded, and
+lyrics sidecars are otherwise ignored. see
+[lyrics](docs/training.md#lyrics).
+
 ## v0.3.5
 
 **`yue2-lora-convert` imports a LoRA trained somewhere else.** the only

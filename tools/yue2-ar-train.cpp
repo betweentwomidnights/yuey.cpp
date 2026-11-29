@@ -119,7 +119,7 @@ int main(int argc, char **argv) {
         for (int i = 1; i < argc; ++i) {
             const std::string key = argv[i];
             if (key == "--help") {
-                std::cout << "Experimental semantic AR LoRA/DoRA trainer (fixed frames, "
+                std::cout << "Experimental semantic AR LoRA/DoRA trainer (shorter examples padded to the longest, "
                              "masked variable prefixes).\n"
                              "--model BF16.gguf --prefix prefix.i32 --tokens codes.i32 "
                              "--out NEW_DIR\n"
@@ -226,15 +226,21 @@ int main(int argc, char **argv) {
         else if (args.count("--prefix") || args.count("--tokens"))
             throw std::runtime_error("single and multi-sample options are mutually exclusive");
         if(args.count("--group-samples")&&groups.empty())throw std::runtime_error("group sampling requires a dataset manifest");
-        size_t max_prefix = 0;
-        const auto frames = samples.front().codes.size();
+        // The trainer holds the longest example; shorter ones (whole songs of
+        // different lengths) are padded and their padding is left out of the loss.
+        size_t max_prefix = 0, frames = 0;
         for (const auto *group : {&samples, &validation, &retention})
             for (const auto &sample : *group) {
-                if (sample.codes.size() != frames || sample.prefix.empty())
-                    throw std::runtime_error(
-                        "all examples must share a nonempty fixed frame count");
+                if (sample.codes.empty() || sample.prefix.empty())
+                    throw std::runtime_error("every example needs a nonempty prefix and frames");
                 max_prefix = std::max(max_prefix, sample.prefix.size());
+                frames = std::max(frames, sample.codes.size());
             }
+        if (args.count("--predict-end"))
+            for (const auto *group : {&samples, &validation, &retention})
+                for (const auto &sample : *group)
+                    if (sample.codes.size() != frames)
+                        throw std::runtime_error("--predict-end requires a fixed frame count");
         if (args.count("--max-prefix")) {
             const auto requested = std::stoul(args.at("--max-prefix"));
             if (requested < max_prefix)

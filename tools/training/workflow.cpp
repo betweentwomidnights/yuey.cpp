@@ -52,7 +52,16 @@ const std::vector<std::string> teacher_storage{"cache", "online"};
 const std::vector<std::string> conditioning_storage{"cache", "rolling", "resident"};
 const std::vector<std::string> request_settings{
     "id", "dataset", "name", "trigger", "window_seconds", "ar_steps", "nar_steps", "rank", "family", "ar_lr", "nar_lr",
-    "kl_weight", "seed", "eval_every", "evaluation_scope", "keep_caches", "teacher_storage", "conditioning_storage", "companion"};
+    "kl_weight", "seed", "eval_every", "evaluation_scope", "keep_caches", "teacher_storage", "conditioning_storage", "companion",
+    "lyrics", "ar_seconds"};
+
+// Measured peak GPU memory of one AR fitter process against the positions in
+// its longest example (prefix plus frames): a DGX Spark (GB10, CUDA), Q4_K_M
+// base, DoRA rank 32, KL 0.2, one probe step on synthetic examples. Vulkan on
+// an 8 GB RTX 5070 Laptop used about 1 GiB more (6.0 GiB for the whole GPU at
+// 1,785 positions); a real 8,460-position run peaked at 27.3 GiB on CUDA.
+const std::vector<std::pair<long long, double>> ar_vram_points{
+    {1899, 4.64}, {2999, 6.70}, {4249, 10.58}, {5499, 14.70}, {7999, 25.21}, {9999, 36.02}};
 
 std::string utf8(const fs::path & path) { return path.u8string(); }
 
@@ -128,9 +137,26 @@ std::vector<const json::Value *> train_rows(const std::vector<json::Value> & eli
 long long teacher_bytes(const std::vector<json::Value> & eligible, const json::Value & options) {
     const auto * weight = options.find("kl_weight");
     if (!weight || !(number_of(*weight) > 0)) return 0;
-    long long total = 0;
-    for (const auto * row : train_rows(eligible)) total += integer_of(*row, "frames") * teacher_row_bytes;
-    return total;
+    // Every teacher file holds the fitter's longest example (training or
+    // heldout): shorter ones are padded with zero rows.
+    long long largest = 0;
+    for (const auto & row : eligible) largest = std::max(largest, integer_of(row, "frames"));
+    return static_cast<long long>(train_rows(eligible).size()) * largest * teacher_row_bytes;
+}
+
+// Interpolated from ar_vram_points; past the last point it grows with the
+// square of the positions, as dense attention does.
+double ar_vram_gib(long long positions) {
+    const auto & p = ar_vram_points;
+    if (positions <= p.front().first) return p.front().second;
+    for (std::size_t i = 1; i < p.size(); ++i) {
+        if (positions <= p[i].first) {
+            const double t = static_cast<double>(positions - p[i - 1].first) / static_cast<double>(p[i].first - p[i - 1].first);
+            return p[i - 1].second + t * (p[i].second - p[i - 1].second);
+        }
+    }
+    const double scale = static_cast<double>(positions) / static_cast<double>(p.back().first);
+    return p.back().second * scale * scale;
 }
 
 #ifdef _WIN32
@@ -238,10 +264,36 @@ json::Value settings(const json::Value & request) {
         if (companion != "instrumental" && companion != "none") throw std::invalid_argument("companion must be instrumental or none");
         if (companion == "none") o["companion"] = json::from_string("none");
     }
+    // Lyrics-aware preparation reads each recording's <stem>.lyrics.txt. Only
+    // true is recorded, so every earlier run keeps its settings and hashes.
+    // The companion is an instrumental adapter whose styles the server
+    // restricts to instrumental requests, so a vocal style trains without it.
+    if (const auto * lyrics = request.find("lyrics")) {
+        if (lyrics->type != json::Type::boolean) throw std::invalid_argument("lyrics must be true or false");
+        if (lyrics->boolean) {
+            if (trains_with_companion(options)) throw std::invalid_argument("lyrics training requires companion none");
+            o["lyrics"] = json::from_bool(true);
+        }
+    }
+    // How much of each vocal song's start AR trains on: the window by
+    // default, up to ten minutes (a value past a song's end takes the whole
+    // song). VRAM grows with the square of the length; see capabilities.
+    if (has(request, "ar_seconds")) {
+        if (!trains_lyrics(options)) throw std::invalid_argument("ar_seconds requires lyrics");
+        o["ar_seconds"] = number_setting(request, "ar_seconds", json::Value{}, number_of(o.at("window_seconds")), 600, true);
+    }
     return options;
 }
 
 bool trains_with_companion(const json::Value & options) { return text_of(options, "companion", "instrumental") != "none"; }
+
+bool trains_lyrics(const json::Value & options) { return option_true(options, "lyrics"); }
+
+fs::path lyrics_sidecar(const fs::path & audio) {
+    auto sidecar = audio;
+    sidecar.replace_extension(".lyrics.txt");
+    return sidecar;
+}
 
 json::Value run_models(const json::Value & models, const json::Value & options) {
     auto output = models;
@@ -276,12 +328,23 @@ json::Value ar_resource_estimate(const std::vector<json::Value> & eligible, cons
     long long disk = 0;
     if (cached && teachers) {
         for (const auto * row : train_rows(eligible)) {
-            disk += integer_of(*row, "frames") * teacher_row_bytes + (integer_of(*row, "prefix_tokens") + integer_of(*row, "frames")) * 4 + 4096;
+            disk += largest * teacher_row_bytes + (integer_of(*row, "prefix_tokens") + integer_of(*row, "frames")) * 4 + 4096;
         }
     }
     auto output = json::object();
     output.object["estimated_ar_host_ram_gib"] = json::from_double(ram / gib);
     output.object["estimated_teacher_disk_gib"] = json::from_double(static_cast<double>(disk) / gib);
+    // The fitter holds the longest prefix and the longest example together.
+    long long prefix = 0;
+    bool known = !eligible.empty();
+    for (const auto & row : eligible) {
+        if (!has(row, "prefix_tokens")) { known = false; break; }
+        prefix = std::max(prefix, integer_of(row, "prefix_tokens"));
+    }
+    if (known) {
+        output.object["ar_positions"] = json::from_integer(prefix + largest - 1);
+        output.object["estimated_ar_vram_gib"] = json::from_double(ar_vram_gib(prefix + largest - 1));
+    }
     return output;
 }
 
@@ -306,9 +369,10 @@ long long conditioning_bytes(const std::vector<json::Value> & eligible, const st
 }
 
 double remaining_disk_bytes(const std::vector<json::Value> & eligible, const json::Value & options, bool ar_done,
-                            long long teacher_present, bool conditioning_complete, long long conditioning_present) {
+                            long long teacher_present, bool conditioning_complete, long long conditioning_present,
+                            const std::vector<json::Value> * ar) {
     const double teacher = ar_done ? 0
-        : std::max(0.0, std::strtod(ar_resource_estimate(eligible, options, "cuda").object.at("estimated_teacher_disk_gib").text.c_str(), nullptr) * gib -
+        : std::max(0.0, std::strtod(ar_resource_estimate(ar ? *ar : eligible, options, "cuda").object.at("estimated_teacher_disk_gib").text.c_str(), nullptr) * gib -
                             static_cast<double>(teacher_present));
     const auto storage = text_of(options, "conditioning_storage", "cache");
     const double conditioning = conditioning_complete && storage == "cache" ? 0
@@ -338,8 +402,9 @@ ExpertBytes expert_bytes(const fs::path & base) {
     return output;
 }
 
-json::Value storage_options(const std::vector<json::Value> & eligible, const json::Value & options, const ExpertBytes & experts) {
-    const auto teacher = teacher_bytes(eligible, options);
+json::Value storage_options(const std::vector<json::Value> & eligible, const json::Value & options, const ExpertBytes & experts,
+                            const std::vector<json::Value> * ar) {
+    const auto teacher = teacher_bytes(ar ? *ar : eligible, options);
     const auto scope = text_of(options, "evaluation_scope", "full");
     auto teachers = json::object();
     auto cache = json::object();
@@ -361,7 +426,27 @@ json::Value storage_options(const std::vector<json::Value> & eligible, const jso
     return output;
 }
 
-json::Value inventory(const fs::path & folder, long long window_seconds, long long seed) {
+std::string sidecar_text(const fs::path & sidecar, const char * what) {
+    // read_text(encoding='utf-8-sig'): no BOM, universal newlines.
+    auto raw = read_text(sidecar);
+    if (raw.rfind("\xEF\xBB\xBF", 0) == 0) raw.erase(0, 3);
+    std::string text;
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '\r') {
+            text.push_back('\n');
+            if (i + 1 < raw.size() && raw[i + 1] == '\n') ++i;
+        } else {
+            text.push_back(raw[i]);
+        }
+    }
+    try {
+        return strip(text);
+    } catch (const std::invalid_argument &) {
+        throw std::invalid_argument(std::string(what) + " is not UTF-8: " + sidecar.filename().u8string());
+    }
+}
+
+json::Value inventory(const fs::path & folder, long long window_seconds, long long seed, bool lyrics) {
     struct Row { json::Value value; std::string sha256; };
     std::vector<Row> rows;
     std::vector<std::string> seen;
@@ -372,23 +457,7 @@ json::Value inventory(const fs::path & folder, long long window_seconds, long lo
         auto sidecar = audio;
         sidecar.replace_extension(".txt");
         if (!fs::is_regular_file(sidecar)) throw std::invalid_argument("Missing caption: " + sidecar.filename().u8string());
-        // read_text(encoding='utf-8-sig'): no BOM, universal newlines.
-        auto raw = read_text(sidecar);
-        if (raw.rfind("\xEF\xBB\xBF", 0) == 0) raw.erase(0, 3);
-        std::string text;
-        for (std::size_t i = 0; i < raw.size(); ++i) {
-            if (raw[i] == '\r') {
-                text.push_back('\n');
-                if (i + 1 < raw.size() && raw[i + 1] == '\n') ++i;
-            } else {
-                text.push_back(raw[i]);
-            }
-        }
-        try {
-            text = strip(text);
-        } catch (const std::invalid_argument &) {
-            throw std::invalid_argument("Caption is not UTF-8: " + sidecar.filename().u8string());
-        }
+        const auto text = sidecar_text(sidecar, "Caption");
         const auto meta = caption_metadata(text);
         const auto bytes = read_text(audio);
         const auto info = audio::audio_info(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size());
@@ -407,6 +476,16 @@ json::Value inventory(const fs::path & folder, long long window_seconds, long lo
         row.object["bpm"] = json::from_double(meta.bpm);
         row.object["key"] = json::from_string(meta.key);
         row.object["split"] = json::from_string("train");
+        // A lyrics run reads <stem>.lyrics.txt. A recording without one, or
+        // with an empty one, is prepared as instrumental music.
+        if (const auto words = lyrics_sidecar(audio); lyrics && fs::is_regular_file(words)) {
+            const auto sung = sidecar_text(words, "Lyrics");
+            if (!sung.empty()) {
+                row.object["lyrics"] = json::from_string(sung);
+                row.object["lyrics_path"] = json::from_string(utf8(fs::canonical(words)));
+                row.object["lyrics_sha256"] = json::from_string(sha256_file(words));
+            }
+        }
         rows.push_back({row, sha});
     }
     if (rows.size() < 2) throw std::invalid_argument("Provide at least two distinct WAV/FLAC recordings with TXT captions");
@@ -433,12 +512,13 @@ json::Value review(const fs::path & run) {
     const auto * rows = data.find("rows");
     if (!rows || rows->type != json::Type::array) throw std::invalid_argument("Training dataset has no rows");
     const auto eligible = eligible_rows(data);
+    const auto ar = ar_eligible_rows(run / "data", eligible);
     const auto * models = runtime.find("models");
     if (!models) throw std::invalid_argument("Training runtime has no models");
     const fs::path base = fs::u8path(text_of(*models, "base"));
     auto weights = fs::file_size(base);
     if (trains_with_companion(options)) weights += fs::file_size(fs::u8path(text_of(*models, "companion")));
-    auto estimate = ar_resource_estimate(eligible, options, text_of(runtime, "device", "cuda"), weights);
+    auto estimate = ar_resource_estimate(ar, options, text_of(runtime, "device", "cuda"), weights);
     // The teacher cache is released before NAR conditioning is written.
     const auto conditioning = conditioning_bytes(eligible, text_of(options, "conditioning_storage", "cache"),
                                                  text_of(options, "evaluation_scope", "full"));
@@ -456,8 +536,22 @@ json::Value review(const fs::path & run) {
     output.object["validation_examples"] = json::from_integer(validation);
     output.object["estimated_conditioning_gib"] = json::from_double(static_cast<double>(conditioning) / gib);
     output.object["estimated_peak_disk_gib"] = json::from_double(peak / gib);
-    output.object["storage_options"] = storage_options(eligible, options, expert_bytes(base));
+    output.object["storage_options"] = storage_options(eligible, options, expert_bytes(base), &ar);
+    if (trains_lyrics(options)) {
+        long long ar_train = 0, ar_validation = 0;
+        for (const auto & row : ar) {
+            ar_train += text_of(row, "split") == "train";
+            ar_validation += text_of(row, "split") == "validation";
+        }
+        output.object["ar_train_examples"] = json::from_integer(ar_train);
+        output.object["ar_validation_examples"] = json::from_integer(ar_validation);
+    }
     return output;
+}
+
+std::vector<json::Value> ar_eligible_rows(const fs::path & data_folder, const std::vector<json::Value> & eligible) {
+    const auto path = data_folder / "ar-dataset.json";
+    return fs::exists(path) ? eligible_rows(read_json(path)) : eligible;
 }
 
 std::string base_encoding(const fs::path & base) {
@@ -523,6 +617,38 @@ json::Value capabilities(const std::optional<fs::path> & runtime) {
     auto settings_list = json::array();
     for (const auto & key : request_settings) settings_list.array.push_back(json::from_string(key));
     output.object["request_settings"] = settings_list;
+    // "lyrics": true reads <stem>.lyrics.txt beside each recording; it needs
+    // "companion": "none". AR trains on each vocal recording's opening window
+    // with its full lyrics (with and without the score); NAR on every window.
+    auto lyrics = json::object();
+    lyrics.object["sidecar"] = json::from_string(".lyrics.txt");
+    lyrics.object["requires_companion"] = json::from_string("none");
+    lyrics.object["ar_examples"] = json::from_string("song-start");
+    // "ar_seconds" lengthens each vocal song's AR example up to the whole
+    // song. It is VRAM-heavy: the fitter's attention is dense, so memory grows
+    // with the square of the positions (lyrics and score tokens plus 25 frames
+    // per second). A run's review reports ar_positions and estimated_ar_vram_gib.
+    auto length = json::object();
+    length.object["default"] = json::from_string("window_seconds");
+    length.object["minimum"] = json::from_string("window_seconds");
+    length.object["maximum"] = json::from_integer(600);
+    length.object["vram_heavy"] = json::from_bool(true);
+    lyrics.object["ar_seconds"] = length;
+    auto vram = json::object();
+    vram.object["measured"] = json::from_string(
+        "Peak GPU memory of one AR fitter process: CUDA (DGX Spark GB10), Q4_K_M base, DoRA rank 32, KL 0.2. "
+        "Vulkan used about 1 GiB more at 1,785 positions. A 30-second window with lyrics and its score is "
+        "about 1,800-2,000 positions; a whole 3-4 minute song with its full score about 8,000-10,000.");
+    auto points = json::array();
+    for (const auto & [positions, peak] : ar_vram_points) {
+        auto point = json::object();
+        point.object["positions"] = json::from_integer(positions);
+        point.object["peak_gib"] = json::from_double(peak);
+        points.array.push_back(point);
+    }
+    vram.object["points"] = points;
+    lyrics.object["ar_vram"] = vram;
+    output.object["lyrics"] = lyrics;
     output.object["storage"] = storage;
     output.object["native"] = native ? *native : json::Value{};
     // Bases a run can train against; setup picks BF16 when installed, else Q4_K_M.

@@ -409,10 +409,11 @@ sidecar's `companion` field, not from the format alone:
   may still ask for it with `use_instrumental_adapter: true`; that composition
   is untested.
 
-The sidecar's `instrumental` field only says the training windows were
-prepared as instrumental music, and is `true` for both kinds. A client that
-locks its instrumental toggle for a style should key on `companion` being
-non-null.
+The sidecar's `instrumental` field only says how the training windows were
+prepared: `true` for instrumental music with or without a companion, and
+`false` for a style trained with [lyrics](training.md#lyrics) (always
+`companion: null`). A client that locks its instrumental toggle for a style
+should key on `companion` being non-null.
 
 #### Imported styles
 

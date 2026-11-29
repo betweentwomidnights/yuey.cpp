@@ -225,10 +225,20 @@ public:
                 if(key!="id" && key!="dataset" && key!="name" && key!="trigger" && key!="window_seconds" &&
                    key!="ar_steps" && key!="nar_steps" && key!="rank" && key!="family" && key!="ar_lr" &&
                    key!="nar_lr" && key!="kl_weight" && key!="seed" && key!="eval_every" && key!="evaluation_scope" && key!="keep_caches" &&
-                   key!="teacher_storage" && key!="conditioning_storage" && key!="companion") throw std::invalid_argument("Unknown training setting: "+key);
+                   key!="teacher_storage" && key!="conditioning_storage" && key!="companion" && key!="lyrics" &&
+                   key!="ar_seconds") throw std::invalid_argument("Unknown training setting: "+key);
             if(const auto *companion=body.find("companion"); companion &&
                (companion->type!=json::Type::string || (companion->text!="instrumental" && companion->text!="none")))
                 throw std::invalid_argument("companion must be instrumental or none");
+            // A vocal style reads each recording's <stem>.lyrics.txt and trains
+            // against the bare base; refuse it here rather than in the worker.
+            if(const auto *lyrics=body.find("lyrics")) {
+                if(lyrics->type!=json::Type::boolean) throw std::invalid_argument("lyrics must be true or false");
+                if(lyrics->boolean && json::string(body,"companion","instrumental")!="none")
+                    throw std::invalid_argument("lyrics training requires companion none");
+            }
+            if(body.find("ar_seconds") && !json::boolean(body,"lyrics",false))
+                throw std::invalid_argument("ar_seconds requires lyrics");
             if(active_locked() || !reserve()) return error_response(409,"The device is in use","training");
             p=root_/id; fs::create_directory(p);
             // Pin defaults for new jobs; existing immutable requests keep their

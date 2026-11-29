@@ -103,7 +103,10 @@ class ArTrainer::Impl {
                                            ar_weight, options.dequantize_base)),
           fixed(model, options.fixed_adapters) {
         try {
-            if (frames < 1 || frames > 2048 || ar < 1 || n > 4096 || options.rank < 1 ||
+            // Up to ten minutes of frames within the generation context. Dense
+            // attention memory grows with n squared: a whole song needs tens of
+            // GiB (docs/training.md#lyrics), so the caller chooses the length.
+            if (frames < 1 || frames > 15000 || ar < 1 || n > 24576 || options.rank < 1 ||
                 options.rank > 128 || !std::isfinite(options.learning_rate) ||
                 options.learning_rate <= 0 || !std::isfinite(options.weight_decay) ||
                 options.weight_decay < 0 || !std::isfinite(options.gradient_clip) ||
@@ -191,6 +194,7 @@ class ArTrainer::Impl {
             outgoing = tensor(H, n);
             prediction = tensor(kCodecSize + 1, targets);
             target = tensor(kCodecSize + 1, targets);
+            loss_scale = tensor(1, 1);
             if (options.kl_weight > 0) {
                 teacher = tensor(kCodecSize + 1, targets);
                 kl_scale = tensor(1, 1);
@@ -345,12 +349,16 @@ class ArTrainer::Impl {
         auto *head = model.get("lm_head.weight");
         auto *semantic_head = fixed.f32_weight(ctx, head, kMusicEndToken, kCodecSize + 1);
         auto *logits = ggml_mul_mat(ctx, semantic_head, selected);
-        tail.task_loss = ggml_cross_entropy_loss(ctx, logits, target);
+        // The cross entropy averages over every target row. A shorter example
+        // is padded with all-zero label (and teacher) rows, which add nothing,
+        // so loss_scale (targets / real rows, exactly 1 when unpadded) turns
+        // the sum back into the mean over its real rows.
+        tail.task_loss = ggml_mul(ctx, loss_scale, ggml_cross_entropy_loss(ctx, logits, target));
         ggml_set_output(tail.task_loss);
         tail.loss = tail.task_loss;
         if (options.kl_weight > 0) {
-            tail.kl_loss =
-                ggml_sub(ctx, ggml_cross_entropy_loss(ctx, logits, teacher), teacher_entropy);
+            tail.kl_loss = ggml_mul(ctx, loss_scale,
+                ggml_sub(ctx, ggml_cross_entropy_loss(ctx, logits, teacher), teacher_entropy));
             ggml_set_output(tail.kl_loss);
             tail.loss = ggml_add(ctx, tail.task_loss, ggml_mul(ctx, kl_scale, tail.kl_loss));
         }
@@ -416,8 +424,13 @@ class ArTrainer::Impl {
             throw std::runtime_error("training compute failed");
     }
     void inputs(const ArTrainingSample &sample, bool regularize = false) {
-        if (sample.prefix.empty() || sample.prefix.size() > ar || sample.codes.size() != frames ||
-            sample.prefix.back() != kMusicStartToken)
+        // An example may have fewer frames than the trainer holds (whole songs
+        // of different lengths). Its codes are followed by padding positions
+        // whose label rows stay zero; causal attention keeps them out of every
+        // real row, and loss_scale averages over the real rows only.
+        const auto real = static_cast<uint32_t>(sample.codes.size());
+        if (sample.prefix.empty() || sample.prefix.size() > ar || real < 1 || real > frames ||
+            (predict_end && real != frames) || sample.prefix.back() != kMusicStartToken)
             throw std::invalid_argument("AR sample shape or MUSIC_START prefix mismatch");
         last_actual_ar = static_cast<uint32_t>(sample.prefix.size());
         const auto pad = ar - last_actual_ar;
@@ -428,13 +441,15 @@ class ArTrainer::Impl {
             if (token < 0 || token >= kGenerationVocabSize)
                 throw std::invalid_argument("AR prefix token out of range");
         for (uint32_t i = 0; i < frames; ++i) {
-            auto code = sample.codes[i];
+            const auto code = i < real ? sample.codes[i] : 0;
             if (code < 0 || code >= kCodecSize)
                 throw std::invalid_argument("AR codec target out of range");
-            labels[size_t(i) * (kCodecSize + 1) + code + 1] = 1;
+            if (i < real)
+                labels[size_t(i) * (kCodecSize + 1) + code + 1] = 1;
             if (predict_end || i + 1 < frames)
                 ids.push_back(kCodecOffset + code);
         }
+        set(loss_scale, {static_cast<float>(double(targets) / double(real + (predict_end ? 1 : 0)))});
         if (predict_end)
             labels[size_t(frames) * (kCodecSize + 1)] = 1;
         if (ids.size() != n)
@@ -491,7 +506,9 @@ class ArTrainer::Impl {
                 }
                 sum += data[col];
             }
-            if (std::abs(sum - 1) > 1e-4)
+            // A padding row (past a shorter example's real codes) is all zero.
+            const bool padding = row >= sample.codes.size() + (predict_end ? 1 : 0);
+            if (padding ? sum != 0 : std::abs(sum - 1) > 1e-4)
                 status[row] = 3;
         });
         if (std::find(status.begin(), status.end(), 1) != status.end())
@@ -604,7 +621,12 @@ class ArTrainer::Impl {
         forward(true);
         auto probabilities = get(prediction);
         double entropy = 0;
-        for (uint32_t row = 0; row < targets; ++row) {
+        // Padding rows hold no distribution, so the KL term (and the entropy
+        // it subtracts, still averaged over every row as the loss is) only
+        // counts real ones.
+        const auto real = static_cast<uint32_t>(sample.codes.size()) + (predict_end ? 1 : 0);
+        std::fill(probabilities.begin() + std::ptrdiff_t(real) * (kCodecSize + 1), probabilities.end(), 0.0F);
+        for (uint32_t row = 0; row < real; ++row) {
             auto *data = probabilities.data() + size_t(row) * (kCodecSize + 1);
             const auto largest = *std::max_element(data, data + kCodecSize + 1);
             double sum = 0;
@@ -811,7 +833,7 @@ class ArTrainer::Impl {
     std::vector<ggml_tensor *> boundaries;
     ggml_tensor *target = nullptr, *mask = nullptr, *positions = nullptr, *token_ids = nullptr;
     ggml_tensor *incoming = nullptr, *outgoing = nullptr, *prediction = nullptr;
-    ggml_tensor *teacher = nullptr, *teacher_entropy = nullptr, *kl_scale = nullptr;
+    ggml_tensor *teacher = nullptr, *teacher_entropy = nullptr, *kl_scale = nullptr, *loss_scale = nullptr;
     float last_kl_scale = 0;
     Graphs front, tail;
     std::vector<Graphs> blocks;

@@ -44,8 +44,9 @@ constexpr const char * usage = R"(usage: yue2-train-run COMMAND [options]
   capabilities [--runtime FILE]   supported recipes and storage modes; with a
                                   training runtime, what its native tools support
   settings --request FILE         validated settings for a run request
-  inventory --dataset DIR --window-seconds N --seed N
-                                  recordings, captions, hashes and holdout split
+  inventory --dataset DIR --window-seconds N --seed N [--lyrics]
+                                  recordings, captions, hashes and holdout split;
+                                  --lyrics also reads each <stem>.lyrics.txt
   review --run DIR                dataset review of a prepared run
   score --events FILE --seconds S --bpm B --key K
                                   re-engrave transcriber events as ABC
@@ -109,7 +110,7 @@ Arguments arguments(const std::vector<std::string> & argv) {
     Arguments output;
     for (std::size_t i = 2; i < argv.size(); ++i) {
         const std::string value = argv[i];
-        if (value == "--prune-checkpoints") {
+        if (value == "--prune-checkpoints" || value == "--lyrics") {
             output.options[value.substr(2)] = "1";
         } else if (value.rfind("--", 0) == 0) {
             if (i + 1 >= argv.size()) throw std::invalid_argument(value + " needs a value");
@@ -150,7 +151,7 @@ json::Value run(const std::string & command, const Arguments & args) {
     if (command == "settings") return training::settings(json::parse(read(fs::u8path(args.required("request")))));
     if (command == "inventory") {
         return training::inventory(fs::u8path(args.required("dataset")), integer(args.required("window-seconds")),
-                                   integer(args.required("seed")));
+                                   integer(args.required("seed")), args.options.count("lyrics") > 0);
     }
     if (command == "review") return training::review(fs::u8path(args.required("run")));
     if (command == "score") {

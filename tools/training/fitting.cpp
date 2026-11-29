@@ -246,14 +246,21 @@ void select_ar(const fs::path & out, const std::vector<json::Value> & rows, cons
         {"initial", ordered.front()}, {"selected", selected}, {"final", ordered.back()}, {"adapter", P(adapter)},
         {"adapter_sha256", S(digest(adapter))}, {"state", step ? P(state) : json::Value{}}, {"evaluations", array_of(ordered)},
         {"subjective_verdict_pending", B(true)}}));
-    std::set<std::string> captions;
+    // Dice prompts are the training captions, kept apart by how the windows
+    // were prepared: vocal ones only exist in a lyrics run.
+    std::set<std::string> captions, vocal;
     for (const auto & row : rows) {
-        if (text(row, "split") == "train" && get(row, "kind", S("real")).text == "real") captions.insert(text(row, "caption"));
+        if (text(row, "split") != "train" || get(row, "kind", S("real")).text != "real") continue;
+        (truthy(get(row, "vocal", B(false))) ? vocal : captions).insert(text(row, "caption"));
     }
     std::vector<std::string> ordered_captions(captions.begin(), captions.end());
+    auto dice = make({{"instrumental", strings(ordered_captions)}});
+    if (!vocal.empty()) dice.object["vocal"] = strings(std::vector<std::string>(vocal.begin(), vocal.end()));
+    std::set<std::string> unique(captions);
+    unique.insert(vocal.begin(), vocal.end());
     save(out / "prompts.json", make({{"version", I(1)},
-        {"source", make({{"name", get(config, "name", S("Style"))}, {"unique_prompts", I(static_cast<long long>(captions.size()))}})},
-        {"dice", make({{"instrumental", strings(ordered_captions)}})}}));
+        {"source", make({{"name", get(config, "name", S("Style"))}, {"unique_prompts", I(static_cast<long long>(unique.size()))}})},
+        {"dice", dice}}));
 }
 
 void select_nar(const fs::path & out, const std::vector<json::Value> & rows) {
@@ -475,7 +482,9 @@ void fit_ar(const FitOptions & o) {
     // path handed to them is absolute.
     const auto out = from_utf8(resolved_path(from_utf8(text(config, "output")))) / o.family;
     if (!fs::exists(out)) fs::create_directory(out);
-    const auto dataset = from_utf8(resolved_path(from_utf8(text(config, "training_dataset"))));
+    // A lyrics run's AR trains on its own manifest of song starts; NAR keeps
+    // every window of training_dataset.
+    const auto dataset = from_utf8(resolved_path(from_utf8(get(config, "ar_dataset", member(config, "training_dataset")).text)));
     const auto data = read_json(dataset);
     if (!truthy(member(data, "completed"))) throw std::invalid_argument("Dataset is not ready");
     const auto rows = eligible(data);
@@ -502,7 +511,10 @@ void fit_ar(const FitOptions & o) {
     long long prefix_slots = 0;
     for (const auto & row : rows) prefix_slots = std::max(prefix_slots, static_cast<long long>(fs::file_size(from_utf8(text(row, "prefix"))) / 4));
     const long long frames = integer(member(data, "frames"));
-    const auto target_steps = static_cast<long long>(std::ceil(number(member(training, "token_budget")) / static_cast<double>(frames)));
+    // A run whose AR examples differ from its windows (ar_seconds) names its
+    // update count; every other run derives it from the token budget.
+    const auto target_steps = training.find("steps") ? integer(member(training, "steps"))
+        : static_cast<long long>(std::ceil(number(member(training, "token_budget")) / static_cast<double>(frames)));
     const auto device = get(config, "device", S("cuda")).text;
     std::vector<std::string> cmd{python_path(binary), "--model", python_path(model)};
     if (companion) { cmd.push_back("--fixed-lora"); cmd.push_back(python_path(*companion)); }

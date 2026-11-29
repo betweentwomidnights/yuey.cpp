@@ -1093,6 +1093,182 @@ void optional_companion() {
     training::set_environment("YUE2_FAKE_BATCH", "");
 }
 
+// --- lyrics-aware preparation ----------------------------------------------------------
+
+void lyrics_training() {
+    // Settings: "lyrics": true needs "companion": "none", and only true is
+    // recorded, so every earlier run keeps its settings and hashes.
+    const auto settings = [](const std::string & request) { return training::settings(parse(request)); };
+    const auto bare = settings(R"({"id":"run","recipe_version":5,"companion":"none"})");
+    assert(!training::trains_lyrics(bare));
+    assert(training::python_equal(bare, settings(R"({"id":"run","recipe_version":5,"companion":"none","lyrics":false})")));
+    const auto sung = settings(R"({"id":"run","recipe_version":5,"companion":"none","lyrics":true})");
+    assert(training::trains_lyrics(sung) && sung.object.at("lyrics").boolean);
+    assert(rejection([&] { settings(R"({"id":"s","lyrics":true})"); }) == "lyrics training requires companion none");
+    assert(rejection([&] { settings(R"({"id":"s","companion":"instrumental","lyrics":true})"); }) == "lyrics training requires companion none");
+    for (const char * request : {R"({"id":"s","companion":"none","lyrics":"yes"})", R"({"id":"s","companion":"none","lyrics":1})"}) {
+        assert(rejection([&] { settings(request); }) == "lyrics must be true or false");
+    }
+    const auto capabilities = training::capabilities(std::nullopt);
+    assert(text(capabilities.object.at("lyrics"), "sidecar") == ".lyrics.txt");
+    assert(text(capabilities.object.at("lyrics"), "requires_companion") == "none");
+    assert(training::lyrics_sidecar(fs::u8path("a/song.wav")) == fs::u8path("a/song.lyrics.txt"));
+
+    // ar_seconds: lyrics runs only, from the window up to ten minutes, and
+    // recorded only when given.
+    assert(!sung.object.count("ar_seconds"));
+    const auto longer = settings(R"({"id":"run","recipe_version":5,"companion":"none","lyrics":true,"ar_seconds":240})");
+    assert(json::stringify(longer.object.at("ar_seconds")) == "240");
+    assert(rejection([&] { settings(R"({"id":"s","companion":"none","ar_seconds":60})"); }) == "ar_seconds requires lyrics");
+    for (const char * request : {R"({"id":"s","companion":"none","lyrics":true,"ar_seconds":20})",
+                                 R"({"id":"s","companion":"none","lyrics":true,"ar_seconds":601})",
+                                 R"({"id":"s","companion":"none","lyrics":true,"ar_seconds":45.5})"}) {
+        assert(!rejection([&] { settings(request); }).empty());
+    }
+    const auto & length = capabilities.object.at("lyrics").object.at("ar_seconds");
+    assert(json::stringify(length.object.at("maximum")) == "600" && length.object.at("vram_heavy").boolean);
+    assert(capabilities.object.at("lyrics").object.at("ar_vram").object.at("points").array.size() == 6);
+    // The review's VRAM estimate follows the longest prefix and example.
+    const auto estimate = [&](long long prefix, long long frames) {
+        auto row = parse(R"({"split":"train"})");
+        row.object["prefix_tokens"] = json::from_integer(prefix);
+        row.object["frames"] = json::from_integer(frames);
+        return training::ar_resource_estimate({row}, longer, "cuda");
+    };
+    const auto window = estimate(1150, 750);
+    assert(json::stringify(window.object.at("ar_positions")) == "1899");
+    assert(std::abs(std::strtod(window.object.at("estimated_ar_vram_gib").text.c_str(), nullptr) - 4.64) < 1e-9);
+    const auto song = estimate(4000, 6000);
+    assert(std::abs(std::strtod(song.object.at("estimated_ar_vram_gib").text.c_str(), nullptr) - 36.02) < 1e-9);
+    const auto past = estimate(9000, 11000);
+    assert(std::strtod(past.object.at("estimated_ar_vram_gib").text.c_str(), nullptr) > 36.02 * 3.9);
+
+    // Inventory: the sidecar's text with a BOM dropped, "\r\n" made "\n" and
+    // the ends trimmed. An empty sidecar or none leaves a recording
+    // instrumental, and without the setting no row changes.
+    Folder folder("lyrics-inventory");
+    const auto & dataset = folder.path();
+    for (int i = 0; i < 4; ++i) {
+        std::vector<float> samples(16000);
+        for (std::size_t k = 0; k < samples.size(); ++k) samples[k] = static_cast<float>(std::sin(k * (i + 1) * .01));
+        const auto wav = yue2::audio::encode_wav_float(samples, 8000, 1);
+        write(dataset / (std::to_string(i) + ".wav"), std::string(wav.begin(), wav.end()));
+        write(dataset / (std::to_string(i) + ".txt"), "dream pop, 88 bpm, D minor");
+    }
+    write(dataset / "0.lyrics.txt", "\xEF\xBB\xBF[Verse]\r\nfirst line\r\n\r\n[Chorus]\r\nsecond line\r\n\r\n");
+    write(dataset / "1.lyrics.txt", "no tags here\n");
+    write(dataset / "2.lyrics.txt", " \n\n");
+    const auto plain = training::inventory(dataset, 2, 123);
+    for (const auto & row : plain.array) assert(!row.object.count("lyrics") && !row.object.count("lyrics_sha256"));
+    const auto rows = training::inventory(dataset, 2, 123, true);
+    std::map<std::string, const json::Value *> by_name;
+    for (const auto & row : rows.array) by_name[fs::u8path(text(row, "path")).filename().u8string()] = &row;
+    assert(text(*by_name.at("0.wav"), "lyrics") == "[Verse]\nfirst line\n\n[Chorus]\nsecond line");
+    assert(text(*by_name.at("0.wav"), "lyrics_sha256") == training::sha256_file(dataset / "0.lyrics.txt"));
+    assert(text(*by_name.at("1.wav"), "lyrics") == "no tags here");
+    assert(!by_name.at("2.wav")->object.count("lyrics") && !by_name.at("3.wav")->object.count("lyrics"));
+    // Rows other than the lyrics keys, and so the holdout split, are unchanged.
+    for (std::size_t i = 0; i < rows.array.size(); ++i) {
+        auto row = rows.array[i];
+        for (const char * key : {"lyrics", "lyrics_path", "lyrics_sha256"}) row.object.erase(key);
+        assert(json::stringify(row) == json::stringify(plain.array[i]));
+    }
+
+    // The AR manifest: a vocal recording trains on its opening window, with
+    // and without its score; its later windows are NAR-only. Instrumental
+    // rows pass through, ineligible ones included.
+    const auto row = [](const std::string & source, long long start, bool vocal, bool eligible, long long tokens) {
+        auto value = parse("{\"source_sha256\":" + json::quote(source) + ",\"track\":" + json::quote(source + ".wav") +
+                           ",\"start_frame\":" + std::to_string(start) + ",\"split\":\"train\",\"frames\":750,\"prefix\":\"p\",\"prefix_sha256\":\"ps\","
+                           "\"prefix_tokens\":" + std::to_string(tokens) + ",\"score\":\"s\",\"score_sha256\":\"ss\"}");
+        value.object["eligible"] = json::from_bool(eligible);
+        if (vocal) {
+            value.object["vocal"] = json::from_bool(true);
+            if (start == 0) {
+                value.object["noscore_prefix"] = json::from_string("n");
+                value.object["noscore_prefix_sha256"] = json::from_string("ns");
+                value.object["noscore_prefix_tokens"] = json::from_integer(tokens / 2);
+                value.object["noscore_codes"] = json::from_string("nc");
+                value.object["noscore_codes_sha256"] = json::from_string("ncs");
+            }
+        }
+        return value;
+    };
+    auto prepared = json::array();
+    prepared.array = {row("v", 0, true, true, 1000), row("v", 750, true, true, 1100), row("i", 0, false, true, 900), row("i", 750, false, false, 900)};
+    for (const std::size_t i : {2, 3}) prepared.array[i].object["split"] = json::from_string("validation");
+    const auto manifest = training::song_start_dataset(prepared, json::from_integer(30), json::object());
+    assert(text(manifest, "format") == "yue2-ar-prepared-dataset-v1" && manifest.object.at("completed").boolean);
+    const auto & examples = manifest.object.at("rows").array;
+    assert(examples.size() == 4);
+    assert(text(examples[0], "score_conditioning") == "full" && text(examples[0], "prefix") == "p" && !examples[0].object.count("noscore_prefix"));
+    assert(text(examples[1], "score_conditioning") == "none" && text(examples[1], "prefix") == "n" && text(examples[1], "prefix_sha256") == "ns");
+    assert(json::stringify(examples[1].object.at("prefix_tokens")) == "500" && !examples[1].object.count("score"));
+    assert(text(examples[1], "codes") == "nc" && text(examples[1], "codes_sha256") == "ncs" && !examples[1].object.count("score_error"));
+    assert(text(examples[2], "source_sha256") == "i" && !examples[3].object.at("eligible").boolean);
+    // An opening longer than the window: the manifest's frames are the
+    // longest example, which the fitter pads the others to.
+    auto song_start = row("s", 0, true, true, 2000);
+    song_start.object["frames"] = json::from_integer(4500);
+    prepared.array.push_back(song_start);
+    const auto padded = training::song_start_dataset(prepared, json::from_integer(180), json::object());
+    assert(json::stringify(padded.object.at("frames")) == "4500" && json::stringify(padded.object.at("ar_seconds")) == "180");
+    assert(json::stringify(padded.object.at("rows").array.back().object.at("frames")) == "4500");
+    prepared.array.pop_back();
+    // A refused score, or a scored example too long for the AR fitter, keeps
+    // only the score-free example and says why. Without one the recording is
+    // left out of AR with its reason; NAR still has its windows.
+    auto held = row("h", 0, true, true, 1000);
+    held.object["split"] = json::from_string("validation");
+    auto refused = row("x", 0, true, false, 1000);
+    refused.object["error"] = json::from_string("Changing meter needs explicit review");
+    auto untranscribed = row("b", 0, true, false, 1000);
+    for (const char * key : {"noscore_prefix", "noscore_prefix_sha256", "noscore_prefix_tokens", "noscore_codes", "noscore_codes_sha256"}) untranscribed.object.erase(key);
+    prepared.array = {refused, row("x", 750, true, true, 1000), row("long", 0, true, true, 24000), untranscribed, held};
+    const auto partial = training::song_start_dataset(prepared, json::from_integer(30), json::object());
+    const auto & kept = partial.object.at("rows").array;
+    assert(kept.size() == 4);
+    assert(text(kept[0], "source_sha256") == "x" && text(kept[0], "score_conditioning") == "none" && kept[0].object.at("eligible").boolean);
+    assert(contains(text(kept[0], "score_error"), "Changing meter") && !kept[0].object.count("error"));
+    assert(text(kept[1], "source_sha256") == "long" && text(kept[1], "score_conditioning") == "none" && contains(text(kept[1], "score_error"), "too long"));
+    const auto & left_out = partial.object.at("excluded_recordings").array;
+    assert(left_out.size() == 1 && text(left_out[0], "track") == "b.wav" && contains(text(left_out[0], "reason"), "no eligible score"));
+    // A split with no AR example at all is refused.
+    prepared.array = {row("v", 0, true, true, 1000), untranscribed};
+    assert(contains(rejection([&] { training::song_start_dataset(prepared, json::from_integer(30), json::object()); }), "No recording in validation"));
+
+    // Dice prompts keep vocal captions apart; publication lists them after
+    // the instrumental ones and marks the style as not instrumental.
+    {
+        Folder selection("lyrics-dice");
+        const auto & out = selection.path();
+        write(out / "native-1" / "metrics.jsonl", "{\"step\":0,\"heldout_per_sample\":[1],\"retention_per_sample\":[]}\n");
+        write(out / "probe" / "step-0.gguf", "adapter");
+        std::vector<json::Value> selected{
+            parse(R"({"split":"train","caption":"t. Instrumental music. Rock.","source_sha256":"a"})"),
+            parse(R"({"split":"train","caption":"t. Pop.","vocal":true,"source_sha256":"b"})"),
+            parse(R"({"split":"validation","caption":"t. Held.","vocal":true,"source_sha256":"c"})")};
+        fit::select_ar(out, selected, json::object());
+        const auto dice = json::parse(slurp(out / "prompts.json")).object.at("dice");
+        const auto & instrumental = dice.object.at("instrumental").array;
+        const auto & vocal = dice.object.at("vocal").array;
+        assert(instrumental.size() == 1 && instrumental[0].text == "t. Instrumental music. Rock.");
+        assert(vocal.size() == 1 && vocal[0].text == "t. Pop.");
+    }
+    {
+        Folder published("lyrics-publish");
+        const auto & root = published.path();
+        const auto run = finished_run(root, "vocal", R"({"family":"lora","trigger":"t","companion":"none","lyrics":true})");
+        write(run / "data" / "lora" / "prompts.json", R"({"dice":{"instrumental":["t. Instrumental music. Rock."],"vocal":["t. Pop."]}})");
+        write(run / "data" / "ar-dataset.json", R"({"rows":[{"vocal":true}]})");
+        const auto style = training::publish(run);
+        assert(!style.object.at("instrumental").boolean && style.object.at("companion").type == json::Type::null);
+        const auto & prompts = style.object.at("prompts").array;
+        assert(prompts.size() == 2 && prompts[0].text == "t. Instrumental music. Rock." && prompts[1].text == "t. Pop.");
+        assert(style.object.at("settings").object.at("lyrics").boolean);
+    }
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -1116,6 +1292,7 @@ int main(int argc, char ** argv) {
 #endif
     settings_and_inventory();
     optional_companion();
+    lyrics_training();
 #if defined(_WIN32) || defined(__linux__)
     // Last: the workflow puts this process in its job object on Windows.
     cache_release();
