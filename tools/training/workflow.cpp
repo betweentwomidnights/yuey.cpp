@@ -63,7 +63,7 @@ const std::vector<std::string> request_settings{
 // 1,785 positions); a real 8,460-position run peaked at 27.3 GiB on CUDA.
 const std::vector<std::pair<long long, double>> ar_vram_points{
     {1899, 3.39}, {2999, 3.40}, {4249, 3.74}, {5499, 4.18}, {7999, 4.90}, {9999, 5.48},
-    {14999, 7.18}, {19999, 8.82}};
+    {14999, 7.18}, {19999, 8.82}, {24575, 10.39}};
 
 std::string utf8(const fs::path & path) { return path.u8string(); }
 

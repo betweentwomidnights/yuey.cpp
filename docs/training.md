@@ -272,10 +272,13 @@ synthetic examples), peak GPU memory of one fitter process and seconds per step:
 | 9,999 | 240 s, a whole 4-minute song | 36.04 GiB | 29.4 | 5.48 GiB | 25.7 |
 | 14,999 | 400 s | — | — | 7.18 GiB | 53.4 |
 | 19,999 | 560 s | — | — | 8.82 GiB | 94.3 |
+| 24,575 | 600 s with a long prefix, the cap | — | — | 10.39 GiB | 143.9 |
 
 Vulkan on an 8 GB RTX 5070 Laptop (process memory, desktop excluded): 4.4 GiB
 at 1,899 (8.0 s/step), 5.1 GiB at 5,499 (34.5 s), 5.9 GiB at 7,999 (57.5 s) and
-6.3 GiB at 9,999 (78 s). So whole 3-to-4-minute songs fit a 16 GB GPU, and an
+6.3 GiB at 9,999 (78 s). A real dense 180-second fit on the Spark (8,460
+positions, padded examples) had peaked at 27.3 GiB at 29.2 s per step. So whole
+3-to-4-minute songs fit a 16 GB GPU, and an
 8 GB one. A score-free example has no score tokens, so it is far shorter than
 the scored one for the same song. The review reports `ar_positions` (the
 longest prefix plus the longest example) and `estimated_ar_vram_gib`,

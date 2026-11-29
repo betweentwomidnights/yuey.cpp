@@ -1127,7 +1127,7 @@ void lyrics_training() {
     }
     const auto & length = capabilities.object.at("lyrics").object.at("ar_seconds");
     assert(json::stringify(length.object.at("maximum")) == "600" && length.object.at("vram_heavy").boolean);
-    assert(capabilities.object.at("lyrics").object.at("ar_vram").object.at("points").array.size() == 8);
+    assert(capabilities.object.at("lyrics").object.at("ar_vram").object.at("points").array.size() == 9);
     // The review's VRAM estimate follows the longest prefix and example.
     const auto estimate = [&](long long prefix, long long frames) {
         auto row = parse(R"({"split":"train"})");
