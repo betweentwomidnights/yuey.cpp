@@ -158,10 +158,9 @@ public:
         // A lyrics run prepares every window for NAR (dataset.json) and a
         // separate AR manifest of song starts. Named only for lyrics runs, so
         // every earlier job keeps its identity.
-        if (lyrics) {
-            cfg.object["ar_dataset"] = P(data_ / "ar-dataset.json");
-            cfg.object["preparation"].object["lyrics"] = B(true);
-        }
+        const bool song_start = lyrics || o.find("ar_seconds");
+        if (song_start) cfg.object["ar_dataset"] = P(data_ / "ar-dataset.json");
+        if (lyrics) cfg.object["preparation"].object["lyrics"] = B(true);
         // Longer AR examples than the window: the fit counts updates, since
         // a token budget in window lengths no longer says how many.
         if (o.find("ar_seconds")) {
@@ -207,7 +206,7 @@ public:
         if (estimate.find("estimated_ar_vram_gib")) {
             update({{"ar_positions", member(estimate, "ar_positions")}, {"estimated_ar_vram_gib", member(estimate, "estimated_ar_vram_gib")}});
         }
-        if (lyrics) {
+        if (song_start) {
             long long ar_train = 0, ar_validation = 0;
             for (const auto & row : ar_rows) { ar_train += text(row, "split") == "train"; ar_validation += text(row, "split") == "validation"; }
             update({{"ar_train_examples", I(ar_train)}, {"ar_validation_examples", I(ar_validation)}});

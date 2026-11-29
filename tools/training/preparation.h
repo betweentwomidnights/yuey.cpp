@@ -48,6 +48,12 @@ constexpr long long max_ar_positions = 24576;
 // score-free one (score_error says why); a recording with neither is listed in
 // excluded_recordings. "frames" is the longest example, which the fitter pads
 // shorter ones to. A split left with no AR example is refused.
+// The rows a song-start AR manifest is built from: a recording with an opening
+// segment (ar_seconds past the window) trains on it instead of its windows,
+// except an instrumental recording whose segment had no usable score, which
+// keeps its windows. A vocal segment always counts: it also trains score-free.
+server::json::Value song_start_examples(const server::json::Value & windows, const server::json::Value & openings);
+
 server::json::Value song_start_dataset(const server::json::Value & rows, const server::json::Value & ar_seconds,
                                        const server::json::Value & tools);
 

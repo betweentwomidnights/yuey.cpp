@@ -1119,7 +1119,9 @@ void lyrics_training() {
     assert(!sung.object.count("ar_seconds"));
     const auto longer = settings(R"({"id":"run","recipe_version":5,"companion":"none","lyrics":true,"ar_seconds":240})");
     assert(json::stringify(longer.object.at("ar_seconds")) == "240");
-    assert(rejection([&] { settings(R"({"id":"s","companion":"none","ar_seconds":60})"); }) == "ar_seconds requires lyrics");
+    // An instrumental run may train whole songs too.
+    const auto instrumental = settings(R"({"id":"s","recipe_version":5,"companion":"none","ar_seconds":240})");
+    assert(json::stringify(instrumental.object.at("ar_seconds")) == "240" && !training::trains_lyrics(instrumental));
     for (const char * request : {R"({"id":"s","companion":"none","lyrics":true,"ar_seconds":20})",
                                  R"({"id":"s","companion":"none","lyrics":true,"ar_seconds":601})",
                                  R"({"id":"s","companion":"none","lyrics":true,"ar_seconds":45.5})"}) {
@@ -1207,6 +1209,30 @@ void lyrics_training() {
     assert(json::stringify(examples[1].object.at("prefix_tokens")) == "500" && !examples[1].object.count("score"));
     assert(text(examples[1], "codes") == "nc" && text(examples[1], "codes_sha256") == "ncs" && !examples[1].object.count("score_error"));
     assert(text(examples[2], "source_sha256") == "i" && !examples[3].object.at("eligible").boolean);
+    // Which rows a song-start manifest uses: a recording with a usable
+    // opening trains on it instead of its windows. A vocal opening always
+    // counts (its score-free example needs no score); an instrumental one
+    // whose score was refused leaves that recording on its windows.
+    {
+        const auto segment = [](const std::string & source, bool vocal, bool eligible) {
+            auto value = parse("{\"source_sha256\":" + json::quote(source) + ",\"start_frame\":0,\"frames\":6000}");
+            value.object["eligible"] = json::from_bool(eligible);
+            if (vocal) value.object["vocal"] = json::from_bool(true);
+            return value;
+        };
+        const auto window = [](const std::string & source, long long start) {
+            return parse("{\"source_sha256\":" + json::quote(source) + ",\"start_frame\":" + std::to_string(start) + ",\"frames\":750}");
+        };
+        auto windows = json::array(), openings = json::array();
+        windows.array = {window("inst", 0), window("inst", 750), window("refused", 0), window("refused", 750), window("sung", 0),
+                         window("short", 0)};
+        openings.array = {segment("inst", false, true), segment("refused", false, false), segment("sung", true, false)};
+        const auto chosen = training::song_start_examples(windows, openings);
+        std::vector<std::string> picked;
+        for (const auto & entry : chosen.array) picked.push_back(text(entry, "source_sha256") + "@" + json::stringify(entry.object.at("frames")));
+        const std::vector<std::string> expected{"refused@750", "refused@750", "short@750", "inst@6000", "sung@6000"};
+        assert(picked == expected);
+    }
     // An opening longer than the window: the manifest's frames are the
     // longest example, which the fitter pads the others to.
     auto song_start = row("s", 0, true, true, 2000);

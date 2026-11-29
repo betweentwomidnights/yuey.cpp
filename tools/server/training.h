@@ -237,8 +237,6 @@ public:
                 if(lyrics->boolean && json::string(body,"companion","instrumental")!="none")
                     throw std::invalid_argument("lyrics training requires companion none");
             }
-            if(body.find("ar_seconds") && !json::boolean(body,"lyrics",false))
-                throw std::invalid_argument("ar_seconds requires lyrics");
             if(active_locked() || !reserve()) return error_response(409,"The device is in use","training");
             p=root_/id; fs::create_directory(p);
             // Pin defaults for new jobs; existing immutable requests keep their

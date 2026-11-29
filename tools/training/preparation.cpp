@@ -256,6 +256,22 @@ void prepare_semantic(const fs::path & config_path) {
     save(out / "preparation-progress.json", make({{"stage", S("semantic-complete")}, {"current", count}, {"total", count}}));
 }
 
+json::Value song_start_examples(const json::Value & windows, const json::Value & openings) {
+    // A recording with an opening segment trains AR on it instead of its
+    // windows: a vocal one always (its score-free example needs no score), an
+    // instrumental one when the segment's score was usable. An instrumental
+    // recording whose segment was refused keeps its windows.
+    std::set<std::string> opened;
+    auto output = json::array();
+    for (const auto & row : openings.array) {
+        if (!truthy(get(row, "vocal", B(false))) && !truthy(member(row, "eligible"))) continue;
+        opened.insert(text(row, "source_sha256"));
+    }
+    for (const auto & row : windows.array) if (!opened.count(text(row, "source_sha256"))) output.array.push_back(row);
+    for (const auto & row : openings.array) if (opened.count(text(row, "source_sha256"))) output.array.push_back(row);
+    return output;
+}
+
 json::Value song_start_dataset(const json::Value & rows, const json::Value & ar_seconds, const json::Value & tools) {
     // Inference plans a whole song from its full lyrics and renders it from
     // the start, so a vocal recording's AR examples are its opening window,
@@ -368,9 +384,12 @@ void prepare_scores(const fs::path & config_path) {
     // request sends (style, full lyrics, score). The rest stay instrumental.
     const bool lyrics_run = truthy(get(preparation, "lyrics", B(false)));
 
-    // ar_seconds longer than the window gives each vocal recording one more
+    // ar_seconds longer than the window gives each recording one more
     // segment: its first ar_seconds (or the whole song when shorter), scored
-    // and prefixed like a window, for AR only. Windows stay NAR's.
+    // and prefixed like a window, for AR only. Windows stay NAR's. A vocal
+    // segment also trains score-free; an instrumental one only with its score,
+    // since an instrumental request cannot leave out the score.
+    const bool song_start = lyrics_run || preparation.find("ar_seconds");
     const long long ar_frames = round_half_even(number(get(preparation, "ar_seconds", preparation_seconds)) * 25);
     struct Planned { const json::Value * source; CaptionMetadata metadata; long long start, frames; bool opening; };
     std::vector<Planned> planned;
@@ -381,7 +400,7 @@ void prepare_scores(const fs::path & config_path) {
                                           static_cast<long long>(std::floor(number(member(source, "seconds")) * 25)));
         for (const auto start : window_starts(real_frames, window_frames, metadata.bpm)) planned.push_back({&source, metadata, start, window_frames, false});
         const auto length = std::min(ar_frames, real_frames);
-        if (lyrics_run && source.find("lyrics") && length > window_frames) openings.push_back({&source, metadata});
+        if (song_start && length > window_frames) openings.push_back({&source, metadata});
     }
     const auto windows = planned.size();
     for (const auto & [source, metadata] : openings) {
@@ -587,17 +606,9 @@ void prepare_scores(const fs::path & config_path) {
         }
         if (actual != expected) throw std::invalid_argument(std::string("At least one whole recording has no eligible score in ") + split);
     }
-    if (lyrics_run) {
-        // A vocal recording with an opening segment trains AR on it instead
-        // of its first window.
-        std::set<std::string> long_opening;
-        for (const auto & row : opened.array) long_opening.insert(text(row, "source_sha256"));
-        auto examples = json::array();
-        for (const auto & row : rows.array) {
-            if (!truthy(get(row, "vocal", B(false))) || !long_opening.count(text(row, "source_sha256"))) examples.array.push_back(row);
-        }
-        for (const auto & row : opened.array) examples.array.push_back(row);
-        save(from_utf8(text(config, "ar_dataset")), song_start_dataset(examples, get(preparation, "ar_seconds", preparation_seconds), tool_identity));
+    if (song_start) {
+        save(from_utf8(text(config, "ar_dataset")),
+             song_start_dataset(song_start_examples(rows, opened), get(preparation, "ar_seconds", preparation_seconds), tool_identity));
     }
     const auto count = I(static_cast<long long>(rows.array.size()));
     save(out / "preparation-progress.json", make({{"stage", S("scores-complete")}, {"current", count}, {"total", count}}));

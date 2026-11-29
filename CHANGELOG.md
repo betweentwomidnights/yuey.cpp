@@ -13,7 +13,10 @@ score. inference plans and renders a whole song from its full lyrics, so AR
 trains each vocal song from its start, once with the segment's score and once
 without one (`symbolic_mode` off, like ai-toolkit's ABC dropout). NAR still
 trains on every window. by default the segment is the first window, which fits
-an 8 GB GPU. `"ar_seconds"` (up to 600) lengthens it, up to the whole song;
+an 8 GB GPU. `"ar_seconds"` (up to 600) lengthens it, up to the whole song,
+in lyrics runs and instrumental runs alike (an instrumental segment trains only
+with its score, as an instrumental request needs one, and falls back to its
+windows when that score is refused);
 songs shorter than that train whole, padded, with the padding left out of the
 loss. the AR fitter runs attention, logits and its MLP graphs in row blocks, so
 memory grows about linearly: measured peaks run from 3.4 GiB for a 30-second

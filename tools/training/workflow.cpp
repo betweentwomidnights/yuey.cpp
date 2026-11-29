@@ -273,11 +273,11 @@ json::Value settings(const json::Value & request) {
             o["lyrics"] = json::from_bool(true);
         }
     }
-    // How much of each vocal song's start AR trains on: the window by
-    // default, up to ten minutes (a value past a song's end takes the whole
-    // song). VRAM grows with the square of the length; see capabilities.
+    // How much of each song's start AR trains on: the window by default, up
+    // to ten minutes (a value past a song's end takes the whole song), for
+    // vocal and instrumental recordings alike. VRAM grows with the square of
+    // the length; see capabilities.
     if (has(request, "ar_seconds")) {
-        if (!trains_lyrics(options)) throw std::invalid_argument("ar_seconds requires lyrics");
         o["ar_seconds"] = number_setting(request, "ar_seconds", json::Value{}, number_of(o.at("window_seconds")), 600, true);
     }
     return options;
@@ -535,7 +535,7 @@ json::Value review(const fs::path & run) {
     output.object["estimated_conditioning_gib"] = json::from_double(static_cast<double>(conditioning) / gib);
     output.object["estimated_peak_disk_gib"] = json::from_double(peak / gib);
     output.object["storage_options"] = storage_options(eligible, options, expert_bytes(base), &ar);
-    if (trains_lyrics(options)) {
+    if (trains_lyrics(options) || has(options, "ar_seconds")) {
         long long ar_train = 0, ar_validation = 0;
         for (const auto & row : ar) {
             ar_train += text_of(row, "split") == "train";

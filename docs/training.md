@@ -240,8 +240,14 @@ the NAR window counts.
 
 ### AR length and VRAM
 
-`ar_seconds` (a lyrics-run setting, from `window_seconds` to 600; recorded only
-when given) sets how much of each vocal song's start AR trains on. With the
+`ar_seconds` (from `window_seconds` to 600; recorded only when given) sets how
+much of each song's start AR trains on, in a lyrics run or an instrumental one.
+An instrumental recording's segment carries the prefix an `instrumental: true`
+request sends (its score with the vocal lane moved to the instruments) and
+trains only with its score: the engine refuses an instrumental request without
+one, so a score-free instrumental example would match no request. When an
+instrumental segment's score is refused, that recording trains AR on its
+windows instead. With the
 default 30-second window, an example is the prefix (lyrics usually 300 to 700
 tokens, plus the window's score) and 750 frames: about as much as an
 instrumental window, which fits an 8 GB GPU. A longer segment is transcribed
