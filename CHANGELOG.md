@@ -2,6 +2,15 @@
 
 ## unreleased
 
+**a stray opening meter no longer refuses a training score.** the
+transcriber often reports a meter such as 1/8 for the first fraction of a
+second before the real 4/4, 3/4 or 2/4, and the score normalizer refused any
+segment with two meters ("Changing meter needs explicit review"). it also took
+the first meter it saw. it now engraves the meter that covers most of the
+segment and ignores others that cover less than one bar of it in total; a
+longer change is still refused. on the billie dataset this recovers 15 of the 17
+refused 30-second windows. scores that had one meter are unchanged.
+
 **a style can train on recordings with vocals.** a run created with
 `"lyrics": true` (it needs `"companion": "none"`; in the trainer,
 **Lyrics · Train with lyrics sidecars**) reads each recording's lyrics from

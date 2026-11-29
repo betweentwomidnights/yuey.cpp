@@ -226,8 +226,12 @@ A vocal score keeps its vocal lane (`yue2-score` runs without
 usual and the AR examples to `data/ar-dataset.json`, which the AR fit, its
 teacher cache and the review estimates read. The score-free example needs no
 transcription, so it is prepared even when the opening segment's score is
-refused (the normalizer refuses a meter change, for example) or the scored
-example exceeds the fitter's 24576 positions. Then only the score-free example
+refused (the normalizer refuses a real meter change, for example) or the scored
+example exceeds the fitter's 24576 positions. The normalizer engraves the meter
+that covers most of a segment. It ignores a stray meter that the transcriber
+often reports for the first fraction of a second (1/8, 3/8 or 5/8 before the
+real 4/4, 3/4 or 2/4) when such meters cover less than one bar of the main one
+in total. A longer change is refused, since one `M:` line cannot engrave it. Then only the score-free example
 trains, and its `score_error` says why. A recording left with neither is listed
 under `excluded_recordings` in `ar-dataset.json` with the reason. In every case
 the recording's usable windows still train NAR. A run whose training or
