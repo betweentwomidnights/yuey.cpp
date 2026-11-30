@@ -809,6 +809,62 @@ void settings_and_inventory() {
     assert(contains(rejection([&] { training::inventory(short_folder.path(), 2, 123); }), "Missing caption"));
     write(short_folder.path() / "one.txt", "synthwave, 88 bpm, D minor");
     assert(contains(rejection([&] { training::inventory(short_folder.path(), 2, 123); }), "shorter"));
+
+    // Given somewhere to list them, short recordings no longer fail the run:
+    // a run without song starts skips them, and one with song starts keeps
+    // them as train-only rows. Holdouts come only from full-length ones.
+    Folder mixed("inventory-mixed");
+    for (int i = 0; i < 3; ++i) {
+        std::vector<float> samples(16000);
+        for (std::size_t k = 0; k < samples.size(); ++k) samples[k] = static_cast<float>(std::sin(k * (i + 1) * .01));
+        const auto full = yue2::audio::encode_wav_float(samples, 8000, 1);
+        write(mixed.path() / (std::to_string(i) + ".wav"), std::string(full.begin(), full.end()));
+        write(mixed.path() / (std::to_string(i) + ".txt"), "synthwave, 88 bpm, D minor");
+    }
+    const auto clip = yue2::audio::encode_wav_float(std::vector<float>(8000, .1F), 8000, 1);
+    write(mixed.path() / "clip.wav", std::string(clip.begin(), clip.end()));
+    write(mixed.path() / "clip.txt", "synthwave, 88 bpm, D minor");
+    assert(contains(rejection([&] { training::inventory(mixed.path(), 2, 123); }), "shorter"));
+    std::vector<json::Value> skipped;
+    const auto windows_only = training::inventory(mixed.path(), 2, 123, false, false, &skipped);
+    assert(windows_only.array.size() == 3 && skipped.size() == 1);
+    assert(fs::u8path(text(skipped[0], "path")).filename() == "clip.wav");
+    assert(text(skipped[0], "reason") == "shorter than the 2-second training window");
+    for (const auto & row : windows_only.array) assert(!row.object.count("short"));
+    skipped.clear();
+    const auto with_starts = training::inventory(mixed.path(), 2, 123, false, true, &skipped);
+    assert(with_starts.array.size() == 4 && skipped.empty());
+    long long held_out = 0;
+    for (const auto & row : with_starts.array) {
+        const bool is_clip = fs::u8path(text(row, "path")).filename() == "clip.wav";
+        assert(row.object.count("short") == (is_clip ? 1U : 0U));
+        if (is_clip) assert(text(row, "split") == "train");
+        held_out += text(row, "split") == "validation";
+    }
+    assert(held_out == 1);
+    // The full-length rows are the same either way.
+    for (const auto & row : windows_only.array) {
+        const auto match = std::find_if(with_starts.array.begin(), with_starts.array.end(),
+                                        [&](const json::Value & other) { return text(other, "path") == text(row, "path"); });
+        assert(match != with_starts.array.end() && json::stringify(*match) == json::stringify(row));
+    }
+    // One full-length recording can't be both trained and held out.
+    Folder lonely("inventory-lonely");
+    for (const char * name : {"long", "clip"}) {
+        const auto audio = std::string(name) == "long" ? yue2::audio::encode_wav_float(std::vector<float>(16000, .1F), 8000, 1) : clip;
+        write(lonely.path() / (std::string(name) + ".wav"), std::string(audio.begin(), audio.end()));
+        write(lonely.path() / (std::string(name) + ".txt"), "synthwave, 88 bpm, D minor");
+    }
+    assert(contains(rejection([&] { training::inventory(lonely.path(), 2, 123, false, true, &skipped); }), "at least two recordings at least as long"));
+
+    // AR openings: past the window, the first ar_frames; shorter than the
+    // window, the whole recording; none without song starts.
+    assert(training::opening_frames(3000, 750, 6000, true) == 3000);
+    assert(training::opening_frames(9000, 750, 6000, true) == 6000);
+    assert(training::opening_frames(500, 750, 6000, true) == 500);
+    assert(training::opening_frames(750, 750, 6000, true) == 0);
+    assert(training::opening_frames(3000, 750, 750, true) == 0);
+    assert(training::opening_frames(500, 750, 6000, false) == 0);
 }
 
 // --- the native tools -----------------------------------------------------------------

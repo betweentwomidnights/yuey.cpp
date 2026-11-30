@@ -67,7 +67,13 @@ std::filesystem::path lyrics_sidecar(const std::filesystem::path & audio);
 // train and recording-level validation holdouts. With lyrics, a recording
 // whose lyrics sidecar holds text also records it (lyrics, lyrics_path,
 // lyrics_sha256); the rest are instrumental and their rows are unchanged.
-json::Value inventory(const std::filesystem::path & folder, long long window_seconds, long long seed, bool lyrics = false);
+// A recording shorter than the window has no window to train. With
+// `skipped` it no longer fails the inventory: when `keep_short` (the run
+// trains AR on song starts) it stays as a row marked "short", which trains
+// AR on the whole recording and is never held out; otherwise it goes into
+// `skipped` with why. Without `skipped`, one fails the inventory as before.
+json::Value inventory(const std::filesystem::path & folder, long long window_seconds, long long seed, bool lyrics = false,
+                      bool keep_short = false, std::vector<json::Value> * skipped = nullptr);
 
 // The AR rows of a prepared run: data/ar-dataset.json for a lyrics run,
 // otherwise the same eligible rows as data/dataset.json.

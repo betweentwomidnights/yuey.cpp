@@ -2,6 +2,15 @@
 
 ## unreleased
 
+**a recording shorter than the training window no longer stops the run.**
+every recording had to be at least as long as the window, so one short
+track in a dataset failed preparation. a run that trains AR on song starts
+(`lyrics` or `ar_seconds`) now keeps it: it trains AR on its whole length,
+padded like any song shorter than `ar_seconds`, and always in the training
+split, since it has no window to evaluate. any other run skips it and lists it
+in the run's state under `skipped`, with the reason. holdouts come only from
+recordings as long as the window, and a run still needs two of them.
+
 **requests can set the score sampler.** yuey plans a score with its own
 sampler (temperature 0.7, top-k 30, top-p 0.9), but only the semantic one was
 settable over HTTP. `/plan` and `/generate` now take `abc_temperature`,

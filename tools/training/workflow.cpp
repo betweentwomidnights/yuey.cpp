@@ -444,7 +444,8 @@ std::string sidecar_text(const fs::path & sidecar, const char * what) {
     }
 }
 
-json::Value inventory(const fs::path & folder, long long window_seconds, long long seed, bool lyrics) {
+json::Value inventory(const fs::path & folder, long long window_seconds, long long seed, bool lyrics, bool keep_short,
+                      std::vector<json::Value> * skipped) {
     struct Row { json::Value value; std::string sha256; };
     std::vector<Row> rows;
     std::vector<std::string> seen;
@@ -461,7 +462,16 @@ json::Value inventory(const fs::path & folder, long long window_seconds, long lo
         const auto info = audio::audio_info(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size());
         if (meta.style.empty()) throw std::invalid_argument("Caption has no style description: " + name);
         const double seconds = static_cast<double>(info.frames) / info.sample_rate;
-        if (seconds < window_seconds) throw std::invalid_argument("Recording shorter than training window: " + name);
+        const bool short_recording = seconds < window_seconds;
+        if (short_recording && !skipped) throw std::invalid_argument("Recording shorter than training window: " + name);
+        if (short_recording && !keep_short) {
+            auto entry = json::object();
+            entry.object["path"] = json::from_string(utf8(fs::canonical(audio)));
+            entry.object["seconds"] = json::from_double(seconds);
+            entry.object["reason"] = json::from_string("shorter than the " + std::to_string(window_seconds) + "-second training window");
+            skipped->push_back(std::move(entry));
+            continue;
+        }
         const auto sha = sha256_hex(bytes);
         if (std::find(seen.begin(), seen.end(), sha) != seen.end()) throw std::invalid_argument("Duplicate recording: " + name);
         seen.push_back(sha);
@@ -474,6 +484,8 @@ json::Value inventory(const fs::path & folder, long long window_seconds, long lo
         row.object["bpm"] = json::from_double(meta.bpm);
         row.object["key"] = json::from_string(meta.key);
         row.object["split"] = json::from_string("train");
+        // Only on a short row, so every other row keeps its identity.
+        if (short_recording) row.object["short"] = json::from_bool(true);
         // A lyrics run reads <stem>.lyrics.txt. A recording without one, or
         // with an empty one, is prepared as instrumental music.
         if (const auto words = lyrics_sidecar(audio); lyrics && fs::is_regular_file(words)) {
@@ -488,10 +500,19 @@ json::Value inventory(const fs::path & folder, long long window_seconds, long lo
     }
     if (rows.size() < 2) throw std::invalid_argument("Provide at least two distinct WAV/FLAC recordings with TXT captions");
     // Recording-level deterministic holdouts; never split neighboring windows.
+    // A short recording has no windows to evaluate, so it always trains.
     std::vector<std::pair<std::string, std::size_t>> order;
-    for (std::size_t i = 0; i < rows.size(); ++i) order.emplace_back(sha256_hex(std::to_string(seed) + rows[i].sha256), i);
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const auto * marked = rows[i].value.find("short");
+        if (!marked || !marked->boolean)
+            order.emplace_back(sha256_hex(std::to_string(seed) + rows[i].sha256), i);
+    }
+    if (order.size() < 2) {
+        throw std::invalid_argument("Provide at least two recordings at least as long as the " + std::to_string(window_seconds) +
+                                    "-second training window");
+    }
     std::stable_sort(order.begin(), order.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
-    const double share = static_cast<double>(rows.size()) * .15;
+    const double share = static_cast<double>(order.size()) * .15;
     const double floor = std::floor(share);
     auto holdouts = static_cast<std::size_t>(floor);
     if (share - floor > .5 || (share - floor == .5 && holdouts % 2)) ++holdouts;

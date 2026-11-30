@@ -138,7 +138,14 @@ public:
             if (!fs::is_regular_file(from_utf8(text(models, name)))) throw std::invalid_argument(std::string("Training model missing: ") + name);
         }
         const bool lyrics = trains_lyrics(o);
-        const auto rows = inventory(from_utf8(text(request_, "dataset")), integer(member(o, "window_seconds")), integer(member(o, "seed")), lyrics);
+        // A run that trains AR on song starts can still use a recording
+        // shorter than the window; any other run skips it and says so.
+        const bool song_start = lyrics || o.find("ar_seconds");
+        std::vector<json::Value> skipped;
+        const auto rows = inventory(from_utf8(text(request_, "dataset")), integer(member(o, "window_seconds")), integer(member(o, "seed")),
+                                    lyrics, song_start, &skipped);
+        auto skipped_rows = json::array();
+        for (auto & entry : skipped) skipped_rows.array.push_back(std::move(entry));
         const auto device = get(runtime_, "device", S("cuda"));
         // Runtime is immutable. Every helper verifies source, cache and model
         // hashes on resume; resolved preparation is retained for inspection.
@@ -158,7 +165,6 @@ public:
         // A lyrics run prepares every window for NAR (dataset.json) and a
         // separate AR manifest of song starts. Named only for lyrics runs, so
         // every earlier job keeps its identity.
-        const bool song_start = lyrics || o.find("ar_seconds");
         if (song_start) cfg.object["ar_dataset"] = P(data_ / "ar-dataset.json");
         if (lyrics) cfg.object["preparation"].object["lyrics"] = B(true);
         // Longer AR examples than the window: the fit counts updates, since
@@ -170,7 +176,7 @@ public:
         const auto path = run_ / "ar-job.json";
         if (fs::exists(path) && !python_equal(read_json(path), cfg)) throw std::invalid_argument("Resolved dataset/runtime changed; create a new run");
         save(path, cfg);
-        update({{"dataset", rows}, {"status", S("running")}});
+        update({{"dataset", rows}, {"skipped", skipped_rows}, {"status", S("running")}});
         command({"prepare-semantic", "--config", python_path(path)}, "semantic", data_ / "preparation-progress.json");
         command({"prepare-scores", "--config", python_path(path)}, "scores", data_ / "preparation-progress.json");
         const auto vae_device = get(runtime_, "vae_device", device);

@@ -111,10 +111,17 @@ score. Source audio and captions stay read-only. Duplicate audio is rejected.
 Scores retain absolute transcribed notes and triplets on a 12-tick quarter grid.
 
 Preparation uses full-track v9 semantic encoding and real, bar-aligned windows
-throughout every recording. Roughly 15% of recordings (at least one) become
-deterministic holdouts. Neighboring windows never straddle training/validation.
-Shorter-than-window recordings and missing metadata require dataset correction;
-they are not padded or silently assigned invented captions.
+throughout every recording. Roughly 15% of recordings at least as long as the
+window (at least one) become deterministic holdouts. Neighboring windows never
+straddle training/validation. Missing metadata requires dataset correction;
+captions are never invented.
+
+A recording shorter than the window has no window to train. In a run that
+trains AR on song starts (`lyrics` or `ar_seconds`), it still trains AR on its
+whole length, padded like any song shorter than `ar_seconds`, and always in the
+training split; NAR never sees it. Any other run skips it, and the run's state
+lists it under `skipped` with the reason. Either way it is never padded into a
+window. A run needs at least two recordings as long as the window.
 
 Review recording splits, captions, window coverage, exclusions and estimated
 conditioning disk use, then start **Train AR + NAR**. The advanced defaults are:
