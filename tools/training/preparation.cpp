@@ -272,6 +272,27 @@ json::Value song_start_examples(const json::Value & windows, const json::Value &
     return output;
 }
 
+void require_split_scores(const json::Value & sources, const json::Value & windows, const json::Value & openings) {
+    // Every recording must give its split something to train. One with
+    // windows needs an eligible window score. One shorter than the window has
+    // no window, only its opening, which counts when song_start_examples
+    // keeps it: vocal, or instrumental with an eligible score.
+    std::set<std::string> windowed;
+    for (const auto & row : windows.array) windowed.insert(text(row, "source_sha256"));
+    for (const char * split : {"train", "validation"}) {
+        std::set<std::string> expected, actual;
+        for (const auto & source : sources.array) if (text(source, "split") == split) expected.insert(text(source, "sha256"));
+        for (const auto & row : windows.array) {
+            if (text(row, "split") == split && truthy(member(row, "eligible"))) actual.insert(text(row, "source_sha256"));
+        }
+        for (const auto & row : openings.array) {
+            if (text(row, "split") != split || windowed.count(text(row, "source_sha256"))) continue;
+            if (truthy(member(row, "eligible")) || truthy(get(row, "vocal", B(false)))) actual.insert(text(row, "source_sha256"));
+        }
+        if (actual != expected) throw std::invalid_argument(std::string("At least one whole recording has no eligible score in ") + split);
+    }
+}
+
 long long opening_frames(long long real_frames, long long window_frames, long long ar_frames, bool song_start) {
     if (!song_start || real_frames <= 0) return 0;
     const auto length = std::min(ar_frames, real_frames);
@@ -607,14 +628,7 @@ void prepare_scores(const fs::path & config_path) {
                   << (truthy(member(record, "eligible")) ? "True" : "False") << " "
                   << (tokens ? tokens->text : get(record, "error", S("None")).text) << std::endl;
     }
-    for (const char * split : {"train", "validation"}) {
-        std::set<std::string> expected, actual;
-        for (const auto & source : member(config, "sources").array) if (text(source, "split") == split) expected.insert(text(source, "sha256"));
-        for (const auto & row : rows.array) {
-            if (text(row, "split") == split && truthy(member(row, "eligible"))) actual.insert(text(row, "source_sha256"));
-        }
-        if (actual != expected) throw std::invalid_argument(std::string("At least one whole recording has no eligible score in ") + split);
-    }
+    require_split_scores(member(config, "sources"), rows, opened);
     if (song_start) {
         save(from_utf8(text(config, "ar_dataset")),
              song_start_dataset(song_start_examples(rows, opened), get(preparation, "ar_seconds", preparation_seconds), tool_identity));

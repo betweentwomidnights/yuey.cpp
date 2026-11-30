@@ -23,6 +23,14 @@ server's listening socket. both forked children now close every descriptor
 above stderr before starting, and the lock is close-on-exec. Windows was not
 affected.
 
+**a recording shorter than the window trains with `ar_seconds` or `lyrics`.**
+v0.3.7 kept such a recording for AR, but the last check in preparation counted
+only window scores, and a recording that short has no window, only its
+opening. so the run failed after transcribing everything, with "At least one
+whole recording has no eligible score in train". the opening now counts toward
+its split: a vocal recording's always, an instrumental one's when its score is
+eligible. recordings with windows are checked as before.
+
 **`yue2-train-run setup` finds the transcriber on a fresh install.** it looked
 for `sheetsage2-mert2-f16.gguf`, the old Python setup's name, while `models.sh`
 and `models.cmd` install `sheetsage2-mert2-0.7B-v1.0-F16.gguf`. it now takes

@@ -60,6 +60,11 @@ server::json::Value song_start_examples(const server::json::Value & windows, con
 // it), which has no window of its own.
 long long opening_frames(long long real_frames, long long window_frames, long long ar_frames, bool song_start);
 
+// Throws unless every source recording in each split has an eligible window
+// score, or, when it is shorter than the window, an opening that trains.
+void require_split_scores(const server::json::Value & sources, const server::json::Value & windows,
+                          const server::json::Value & openings);
+
 server::json::Value song_start_dataset(const server::json::Value & rows, const server::json::Value & ar_seconds,
                                        const server::json::Value & tools);
 
