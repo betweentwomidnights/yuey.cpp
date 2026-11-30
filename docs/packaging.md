@@ -184,6 +184,44 @@ run, use `gh workflow run release.yml --ref main -f platforms=macos` without a
 tag. with a tag, the workflow requires signing, attests the zip, and attaches
 it and `SHA256SUMS-macos` to the existing release.
 
+### building on a self-hosted Mac
+
+hosted macOS arm64 runners are often unavailable: the job is cancelled with
+"not acquired by Runner of type hosted even after multiple attempts". when that
+happens, dispatch the macOS package onto the maintainer's Apple silicon Mac:
+
+```
+gh workflow run release.yml --ref main -f platforms=macos -f macos_runner=self-hosted
+gh workflow run release.yml --ref main -f tag=v0.3.8 -f platforms=macos -f macos_runner=self-hosted
+```
+
+the first is a dry run; the second builds, signs, notarizes, attests and
+attaches to an existing release. only a dispatch can pick the Mac. a release
+event, and anything a pull request starts, has no inputs and runs hosted. the
+job takes Xcode from `/Applications/Xcode_26.2.app` when it exists and
+otherwise the selected Xcode, and it needs the macOS 26 SDK. the signing
+keychain it creates is removed afterwards and the user's keychain search list
+restored. on a real Apple GPU, the Metal tests that CI's paravirtual device
+skips actually run.
+
+setting up the Mac, once per repository:
+
+1. the repository requires approval before running workflows from **all**
+   outside contributors (Settings → Actions → General → "Fork pull request
+   workflows from outside collaborators"). the repository is public; with
+   anything less, a pull request from a returning contributor could run its
+   own workflow on the Mac.
+2. install Xcode 26, Rosetta (`softwareupdate --install-rosetta
+   --agree-to-license`), CMake and the GitHub CLI.
+3. Settings → Actions → Runners → New self-hosted runner, macOS, ARM64, and
+   follow its commands in a folder of their own. keep the default labels
+   (`self-hosted`, `macOS`, `ARM64`). each repository registers its own runner,
+   since the account has no organization to share one; one Mac can run them all.
+4. run it as a service (`./svc.sh install && ./svc.sh start`) or with
+   `./run.sh` while a release needs it. the service keeps the `PATH` from
+   when it was configured, so configure it from a shell where `cmake` and
+   `gh` are found. the Mac has to be awake and online for the job.
+
 for a production release, dispatch from the tagged source revision with
 `platforms=all` and `publish_stable=true`. after both jobs finish, CI verifies
 every archive's checksum and attestation, checks the packaged source and GGML
