@@ -1289,6 +1289,40 @@ void lyrics_training() {
         const std::vector<std::string> expected{"refused@750", "refused@750", "short@750", "inst@6000", "sung@6000"};
         assert(picked == expected);
     }
+    // Each split needs a trainable score from every recording. A recording
+    // shorter than the window has no window rows; its opening counts instead
+    // (an ar_seconds run used to fail here with "no eligible score in train").
+    {
+        const auto source = [](const std::string & sha, const char * split) {
+            return parse("{\"sha256\":" + json::quote(sha) + ",\"split\":\"" + split + "\"}");
+        };
+        const auto scored = [](const std::string & sha, const char * split, bool eligible, bool vocal) {
+            auto value = parse("{\"source_sha256\":" + json::quote(sha) + ",\"split\":\"" + split + "\"}");
+            value.object["eligible"] = json::from_bool(eligible);
+            if (vocal) value.object["vocal"] = json::from_bool(true);
+            return value;
+        };
+        const auto fails = [](const json::Value & sources, const json::Value & windows, const json::Value & openings) {
+            try { training::require_split_scores(sources, windows, openings); } catch (const std::invalid_argument &) { return true; }
+            return false;
+        };
+        auto sources = json::array(), windows = json::array(), openings = json::array();
+        sources.array = {source("long", "train"), source("held", "validation"), source("short", "train")};
+        windows.array = {scored("long", "train", true, false), scored("held", "validation", true, false)};
+        openings.array = {scored("long", "train", true, false), scored("held", "validation", true, false),
+                          scored("short", "train", true, false)};
+        assert(!fails(sources, windows, openings));
+        openings.array.back() = scored("short", "train", false, false); // refused instrumental: nothing trains
+        assert(fails(sources, windows, openings));
+        openings.array.back() = scored("short", "train", false, true); // vocal: its score-free example trains
+        assert(!fails(sources, windows, openings));
+        openings.array.pop_back(); // no opening at all
+        assert(fails(sources, windows, openings));
+        // A recording with windows still needs an eligible window score.
+        windows.array[0] = scored("long", "train", false, false);
+        openings.array.push_back(scored("short", "train", true, false));
+        assert(fails(sources, windows, openings));
+    }
     // An opening longer than the window: the manifest's frames are the
     // longest example, which the fitter pads the others to.
     auto song_start = row("s", 0, true, true, 2000);
