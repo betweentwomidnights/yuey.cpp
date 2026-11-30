@@ -106,7 +106,10 @@ fi
 STAGE="$BUILD_PATH/package/macos"
 rm -rf "$BUILD_PATH/package"
 mkdir -p "$STAGE"
+# The training tools are what yue2-train-run setup and the server's
+# --training-config need, as in the Windows and Linux packages.
 TOOLS=(yue2-server yue2-generate yue2-transcribe yue2-semantic-tokenize yue2-lora-convert
+       yue2-train-run yue2-ar-train yue2-train yue2-score yue2-vae-encode
        yue2-inspect-generation yue2-quantize yue2-quant-check yue2-quant-eval)
 BINARIES=()
 for tool in "${TOOLS[@]}"; do

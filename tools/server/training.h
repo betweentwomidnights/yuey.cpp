@@ -22,6 +22,10 @@
 #include <sys/wait.h>
 #include <sys/file.h>
 #include <fcntl.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#include <sys/types.h>
+#endif
 #endif
 
 namespace yue2::server::training {
@@ -40,7 +44,7 @@ public:
         handle_=CreateFileW((root/"admission.lock").c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
         if(handle_==INVALID_HANDLE_VALUE) throw std::runtime_error("Training registry is busy; retry shortly");
 #else
-        handle_=open((root/"admission.lock").c_str(),O_CREAT|O_RDWR,0600);
+        handle_=open((root/"admission.lock").c_str(),O_CREAT|O_RDWR|O_CLOEXEC,0600);
         if(handle_<0) throw std::runtime_error("Cannot open training registry lock");
         if(flock(handle_,LOCK_EX|LOCK_NB)!=0) { close(handle_); handle_=-1; throw std::runtime_error("Training registry is busy; retry shortly"); }
 #endif
@@ -124,9 +128,19 @@ inline std::string process_identity(unsigned long pid) {
     // Reap children we launched; adopted workers are not our children.
     int status; if (waitpid(pid, &status, WNOHANG) == static_cast<pid_t>(pid)) return {};
     if (kill(pid, 0) != 0) return {};
+#ifdef __APPLE__
+    // macOS has no /proc: the kernel's process start time, as the training
+    // worker reports its own (training/process.cpp), so a reused pid differs.
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(pid)};
+    struct kinfo_proc info{}; size_t size = sizeof(info);
+    if (sysctl(mib, 4, &info, &size, nullptr, 0) != 0 || size == 0) return {};
+    const auto &start = info.kp_proc.p_starttime;
+    return std::to_string(static_cast<long long>(start.tv_sec)) + "." + std::to_string(static_cast<long long>(start.tv_usec));
+#else
     std::ifstream in("/proc/" + std::to_string(pid) + "/stat"); std::string line; std::getline(in, line);
     if (line.empty()) return {}; auto end = line.rfind(')'); std::istringstream fields(line.substr(end+2));
     std::string field; for (int i=3; i<=22; ++i) fields >> field; return field;
+#endif
 #endif
 }
 #ifdef _WIN32
@@ -148,8 +162,14 @@ inline unsigned long launch(const fs::path &program, const fs::path &run, const 
         throw std::runtime_error("Cannot launch yue2-train-run; check bin in --training-config");
     CloseHandle(process.hThread); CloseHandle(process.hProcess); return process.dwProcessId;
 #else
+    // The worker must inherit none of the server's descriptors: holding the
+    // registry lock would refuse every later stop and resume, and holding the
+    // listening socket would keep the port bound after the server exits.
+    // Windows passes no handles (bInheritHandles FALSE); here the child closes
+    // everything above stderr itself, with only async-signal-safe calls.
+    long limit=sysconf(_SC_OPEN_MAX); if(limit<0 || limit>65536) limit=65536;
     const pid_t pid=fork(); if(pid<0) throw std::runtime_error("Cannot fork training worker");
-    if(pid==0) { chdir(cwd.c_str()); execl(program.c_str(),program.c_str(),"workflow","--run",run.c_str(),"--action",action.c_str(),nullptr); _exit(127); }
+    if(pid==0) { for(int fd=3; fd<limit; ++fd) close(fd); chdir(cwd.c_str()); execl(program.c_str(),program.c_str(),"workflow","--run",run.c_str(),"--action",action.c_str(),nullptr); _exit(127); }
     return pid;
 #endif
 }
@@ -170,8 +190,8 @@ class Manager {
     }
 public:
     explicit Manager(const fs::path &path):config_path_(path) {
-#if !defined(_WIN32) && !defined(__linux__)
-        if(!path.empty()) throw std::invalid_argument("Local training ownership currently supports Windows and Linux");
+#if !defined(_WIN32) && !defined(__linux__) && !defined(__APPLE__)
+        if(!path.empty()) throw std::invalid_argument("Local training ownership currently supports Windows, Linux and macOS");
 #endif
         if (!path.empty()) {
             auto c=config(); const auto root=json::string(c,"run_root");

@@ -407,8 +407,8 @@ void write_training_runtime(const fs::path & bin, const fs::path & models_dir, c
     if (base_encoding != "auto" && base_encoding != "bf16" && base_encoding != "q4_k_m") {
         throw std::invalid_argument("base encoding must be auto, bf16 or q4_k_m");
     }
-#if !defined(_WIN32) && !defined(__linux__)
-    throw std::invalid_argument("Local training ownership currently supports Windows and Linux");
+#if !defined(_WIN32) && !defined(__linux__) && !defined(__APPLE__)
+    throw std::invalid_argument("Local training ownership currently supports Windows, Linux and macOS");
 #endif
     if (fs::exists(out)) throw std::invalid_argument("Output exists; choose a new config path");
     for (const char * tool : {"yue2-train-run", "yue2-ar-train", "yue2-train", "yue2-score", "yue2-transcribe", "yue2-semantic-tokenize", "yue2-vae-encode"}) {
@@ -423,6 +423,11 @@ void write_training_runtime(const fs::path & bin, const fs::path & models_dir, c
     };
     const char * base = base_encoding == "q4_k_m" || (base_encoding == "auto" && !installed("yue2-3.6B-v1.0-BF16.gguf"))
         ? "yue2-3.6B-v1.0-Q4_K_M.gguf" : "yue2-3.6B-v1.0-BF16.gguf";
+    // models.sh/models.cmd install the transcriber under its release name; the
+    // Python setup used the converter's earlier name. Take either, preferring
+    // the release name, so an error names the file the downloaders install.
+    const char * transcriber = installed("sheetsage2-mert2-f16.gguf") && !installed("sheetsage2-mert2-0.7B-v1.0-F16.gguf")
+        ? "sheetsage2-mert2-f16.gguf" : "sheetsage2-mert2-0.7B-v1.0-F16.gguf";
     const auto model = [&](const char * name) {
         std::vector<fs::path> found;
         if (fs::is_directory(models_dir)) {
@@ -434,9 +439,14 @@ void write_training_runtime(const fs::path & bin, const fs::path & models_dir, c
         return S(resolved_path(found[0]));
     };
     const auto config = make({{"bin", S(resolved_path(bin))}, {"run_root", S(resolved_path(run_root))}, {"models_dir", S(resolved_path(models_dir))},
-        {"device", S("cuda")}, {"threads", I(6)},
+#ifdef __APPLE__
+        {"device", S("metal")},
+#else
+        {"device", S("cuda")},
+#endif
+        {"threads", I(6)},
         {"models", make({{"base", model(base)}, {"vae", model("yue2-vae-v1.0-F16.gguf")},
-                         {"semantic", model("yue2-semantic-tokenizer-0.7B-v1.0-F16.gguf")}, {"transcriber", model("sheetsage2-mert2-f16.gguf")},
+                         {"semantic", model("yue2-semantic-tokenizer-0.7B-v1.0-F16.gguf")}, {"transcriber", model(transcriber)},
                          {"tokenizer", model("yue2-qwen.tiktoken")}, {"companion", model("yue2-instrumental-cot-full-v1.0-F16-LoRA.gguf")}})}});
     save(out, config);
     std::cout << "Start yue2-server with --training-config " << resolved_path(out) << std::endl;

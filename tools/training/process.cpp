@@ -24,6 +24,8 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+#include <sys/sysctl.h>
+#include <sys/types.h>
 #endif
 #endif
 
@@ -302,6 +304,10 @@ pid_t spawn(const std::filesystem::path & program, const std::vector<std::string
     int status_pipe[2];
     if (pipe(status_pipe) != 0) return -1;
     fcntl(status_pipe[1], F_SETFD, FD_CLOEXEC);
+    // A stage inherits nothing but its standard streams and the exec status
+    // pipe: not this process's logs and pipes, nor anything it inherited.
+    long limit = sysconf(_SC_OPEN_MAX);
+    if (limit < 0 || limit > 65536) limit = 65536;
     const pid_t child = fork();
     if (child < 0) { close(status_pipe[0]); close(status_pipe[1]); return -1; }
     if (child == 0) {
@@ -310,6 +316,7 @@ pid_t spawn(const std::filesystem::path & program, const std::vector<std::string
         if (null >= 0) dup2(null, STDIN_FILENO);
         dup2(output_fd, STDOUT_FILENO);
         dup2(error_fd >= 0 ? error_fd : null, STDERR_FILENO);
+        for (int fd = 3; fd < limit; ++fd) if (fd != status_pipe[1]) close(fd);
         if (!cwd.empty() && chdir(cwd.c_str()) != 0) { const char failed = 1; (void)!write(status_pipe[1], &failed, 1); _exit(127); }
         std::vector<char *> argv{const_cast<char *>(program.c_str())};
         for (const auto & argument : arguments) argv.push_back(const_cast<char *>(argument.c_str()));
@@ -428,6 +435,15 @@ std::filesystem::path current_executable() {
 }
 
 std::string own_process_identity() {
+#ifdef __APPLE__
+    // The same start time the server reads for this pid (server/training.h).
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(getpid())};
+    struct kinfo_proc info{};
+    std::size_t size = sizeof(info);
+    if (sysctl(mib, 4, &info, &size, nullptr, 0) != 0 || size == 0) throw std::runtime_error("Cannot identify the training worker");
+    const auto & start = info.kp_proc.p_starttime;
+    return std::to_string(static_cast<long long>(start.tv_sec)) + "." + std::to_string(static_cast<long long>(start.tv_usec));
+#endif
     std::ifstream in("/proc/self/stat");
     std::string line;
     std::getline(in, line);
