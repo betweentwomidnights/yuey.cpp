@@ -927,7 +927,7 @@ private:
             "\"instrumental_best_effort\":" + json_bool(configuration_.instrumental_loras.empty()) + ","
             "\"vocal_rest_experiment\":true,"
             "\"instrumental_methods\":[\"transfer\",\"rest\"],"
-            "\"score_editing\":true,\"score_aligned_generation\":true,"
+            "\"score_editing\":true,\"score_aligned_generation\":true,\"score_sampling\":true,"
             "\"model_downloads\":false," + kAudioFormatsJson + "," + kScoreTransformsJson +
             "},\"devices\":[";
         for (std::size_t index = 0; index < devices.size(); ++index) {
@@ -1267,6 +1267,20 @@ private:
         semantic.repetition_penalty = static_cast<float>(
             json::number(root, "repetition_penalty", semantic.repetition_penalty));
         run.generation.abc.max_tokens = json::u32(root, "abc_max_tokens", run.generation.abc.max_tokens);
+        // Score planning has its own sampler, cooler than the semantic one so
+        // the chart stays coherent. Checked here so a bad value fails the
+        // request before any model loads.
+        auto & score_sampler = run.generation.abc;
+        score_sampler.temperature = static_cast<float>(json::number(root, "abc_temperature", score_sampler.temperature));
+        score_sampler.top_p = static_cast<float>(json::number(root, "abc_top_p", score_sampler.top_p));
+        score_sampler.top_k = json::u32(root, "abc_top_k", score_sampler.top_k);
+        if (!std::isfinite(score_sampler.temperature) || score_sampler.temperature < 0.0F || score_sampler.temperature > 5.0F) {
+            throw std::invalid_argument("abc_temperature must be in [0, 5]");
+        }
+        if (!std::isfinite(score_sampler.top_p) || score_sampler.top_p <= 0.0F || score_sampler.top_p > 1.0F) {
+            throw std::invalid_argument("abc_top_p must be in (0, 1]");
+        }
+        if (score_sampler.top_k < 1) throw std::invalid_argument("abc_top_k must be at least 1");
         run.flow.ode_steps = json::u32(root, "ode_steps", run.flow.ode_steps);
 
         // "wav" stays the default so a client that never asks is never surprised.

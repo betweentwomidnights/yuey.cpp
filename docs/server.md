@@ -276,6 +276,7 @@ dragging even when the user does not want generated audio.
   "temperature": 1.0, "top_k": 100, "top_p": 0.95, "repetition_penalty": 1.2,
   "semantic_max_tokens": 9000, "semantic_min_tokens": 200,
   "abc_max_tokens": 4096, "ode_steps": 32,
+  "abc_temperature": 0.7, "abc_top_k": 30, "abc_top_p": 0.9,
   "loras": [{"name": "my-style", "strength": 0.8}],
   "keep_models": false,
   "audio_format": "wav"
@@ -357,6 +358,17 @@ dragging even when the user does not want generated audio.
   thing: that one bounds the *score* before any audio is rendered, so the
   result still ends musically. Reach for `target_bars` or
   `natural_max_seconds` to set length, and for these only as a hard stop.
+- **`temperature`, `top_k`, `top_p`, `repetition_penalty`** sample the
+  semantic (audio) tokens; **`abc_temperature`, `abc_top_k`, `abc_top_p`**
+  sample the score while yuey plans it, and do nothing when the request
+  supplies `abc`. The score sampler defaults to 0.7 / 30 / 0.9, cooler than
+  the semantic 1.0 / 100 / 0.95, so the chart stays coherent. Temperatures are
+  in [0, 5], top-p in (0, 1] and top-k at least 1. `/props` lists
+  `score_sampling` among the capabilities of a server that takes the score
+  fields. **`ode_steps`** is the audio decoder's step count (32 by default):
+  more cost decode time linearly. **`guidance_scale`** is classifier-free
+  guidance for the AR stages; 1.0 is none, and a higher value runs a second,
+  unconditioned pass.
 - **`loras`** entries name an adapter in `--adapters-dir` or give a `path`.
   Adapters are bound when the model loads, so a different set reloads it.
   Omitting `loras` uses the `--lora` defaults.
