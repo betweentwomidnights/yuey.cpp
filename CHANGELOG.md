@@ -11,6 +11,13 @@ split, since it has no window to evaluate. any other run skips it and lists it
 in the run's state under `skipped`, with the reason. holdouts come only from
 recordings as long as the window, and a run still needs two of them.
 
+**requests can set the score sampler.** yuey plans a score with its own
+sampler (temperature 0.7, top-k 30, top-p 0.9), but only the semantic one was
+settable over HTTP. `/plan` and `/generate` now take `abc_temperature`,
+`abc_top_k` and `abc_top_p`, checked before any model loads, and `/props`
+lists `score_sampling`. they do nothing when the request supplies a score.
+the YuE2 sv-billie LoRA, for one, recommends 0.8 / 40 / 0.925 when planning.
+
 ## v0.3.6
 
 **a stray opening meter no longer refuses a training score.** the
