@@ -1,13 +1,32 @@
 # changelog
 
-## unreleased
+## v0.3.8
 
-**training on macOS (Metal), pending validation on Apple hardware.** the
-training tools now ship in the macOS package, and local training ownership
-works on macOS: the server and the training worker identify a process by its
-kernel start time from `sysctl` where Linux reads `/proc`. a device name now
-also matches the ggml backend's own name, so `"metal"` finds Metal's `MTL0` as
-`"cuda"` finds `CUDA0`, and `yue2-train-run setup` writes `"metal"` on macOS.
+**training runs on macOS with Metal.** validated on an Apple M4: a real run
+prepared, fit AR and NAR, published its style, stopped, continued from its
+checkpoint, and rendered with the style. the training tools now ship in the
+macOS package, and local training ownership works there: the server and the
+worker identify a process by its kernel start time from `sysctl` where Linux
+reads `/proc`. a device name also matches the ggml backend's own name, so
+`"metal"` finds Metal's `MTL0` as `"cuda"` finds `CUDA0`, and
+`yue2-train-run setup` writes `"metal"` on macOS. ggml moves to `ccf617d2`,
+which adds the Metal `DIAG_MASK_INF` kernel the AR trainer's row-blocked
+attention needs; before it, an AR fit couldn't start on Metal. an M4 Air
+takes about 29 s per AR update on 30-second windows, about 13 times the DGX
+Spark, with a peak of 2.9 GB.
+
+**stop and continue work on Linux and macOS.** the server forked the training
+worker while it held the registry lock, without close-on-exec, so the worker
+and every stage under it held the lock for the whole run: every stop, resume
+and admission answered "Training registry is busy". they also inherited the
+server's listening socket. both forked children now close every descriptor
+above stderr before starting, and the lock is close-on-exec. Windows was not
+affected.
+
+**`yue2-train-run setup` finds the transcriber on a fresh install.** it looked
+for `sheetsage2-mert2-f16.gguf`, the old Python setup's name, while `models.sh`
+and `models.cmd` install `sheetsage2-mert2-0.7B-v1.0-F16.gguf`. it now takes
+either, preferring the release name.
 
 ## v0.3.7
 
