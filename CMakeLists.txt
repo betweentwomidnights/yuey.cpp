@@ -358,7 +358,7 @@ if(YUE2_BUILD_TESTS)
     yue2_enable_test_assertions(yue2-server-support-test)
     add_test(NAME yue2-server-support-test COMMAND yue2-server-support-test)
 
-    if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(yue2-training-owner-test tests/training_owner_test.cpp)
         target_include_directories(yue2-training-owner-test PRIVATE tools)
         target_link_libraries(yue2-training-owner-test PRIVATE yue2-server-support yue2-training-support)

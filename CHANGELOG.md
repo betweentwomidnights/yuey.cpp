@@ -1,5 +1,14 @@
 # changelog
 
+## unreleased
+
+**training on macOS (Metal), pending validation on Apple hardware.** the
+training tools now ship in the macOS package, and local training ownership
+works on macOS: the server and the training worker identify a process by its
+kernel start time from `sysctl` where Linux reads `/proc`. a device name now
+also matches the ggml backend's own name, so `"metal"` finds Metal's `MTL0` as
+`"cuda"` finds `CUDA0`, and `yue2-train-run setup` writes `"metal"` on macOS.
+
 ## v0.3.7
 
 **a recording shorter than the training window no longer stops the run.**

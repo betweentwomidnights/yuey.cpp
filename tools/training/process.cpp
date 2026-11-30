@@ -24,6 +24,8 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+#include <sys/sysctl.h>
+#include <sys/types.h>
 #endif
 #endif
 
@@ -428,6 +430,15 @@ std::filesystem::path current_executable() {
 }
 
 std::string own_process_identity() {
+#ifdef __APPLE__
+    // The same start time the server reads for this pid (server/training.h).
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(getpid())};
+    struct kinfo_proc info{};
+    std::size_t size = sizeof(info);
+    if (sysctl(mib, 4, &info, &size, nullptr, 0) != 0 || size == 0) throw std::runtime_error("Cannot identify the training worker");
+    const auto & start = info.kp_proc.p_starttime;
+    return std::to_string(static_cast<long long>(start.tv_sec)) + "." + std::to_string(static_cast<long long>(start.tv_usec));
+#endif
     std::ifstream in("/proc/self/stat");
     std::string line;
     std::getline(in, line);

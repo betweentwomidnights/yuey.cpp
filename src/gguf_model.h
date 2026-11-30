@@ -120,8 +120,11 @@ inline ggml_backend_t make_backend(
                 // the same rule the automatic choice below applies.
                 std::size_t best_memory = 0;
                 for (auto * device : devices) {
+                    // The backend's own name too, so "metal" finds MTL0 as "cuda"
+                    // finds CUDA0 and "vulkan" finds Vulkan0.
                     std::string haystack = std::string(ggml_backend_dev_name(device)) + " " +
-                        ggml_backend_dev_description(device);
+                        ggml_backend_dev_description(device) + " " +
+                        ggml_backend_reg_name(ggml_backend_dev_backend_reg(device));
                     for (char & c : haystack) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
                     if (haystack.find(needle) == std::string::npos) continue;
                     std::size_t free = 0, total = 0;

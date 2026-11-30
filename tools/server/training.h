@@ -22,6 +22,10 @@
 #include <sys/wait.h>
 #include <sys/file.h>
 #include <fcntl.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#include <sys/types.h>
+#endif
 #endif
 
 namespace yue2::server::training {
@@ -124,9 +128,19 @@ inline std::string process_identity(unsigned long pid) {
     // Reap children we launched; adopted workers are not our children.
     int status; if (waitpid(pid, &status, WNOHANG) == static_cast<pid_t>(pid)) return {};
     if (kill(pid, 0) != 0) return {};
+#ifdef __APPLE__
+    // macOS has no /proc: the kernel's process start time, as the training
+    // worker reports its own (training/process.cpp), so a reused pid differs.
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(pid)};
+    struct kinfo_proc info{}; size_t size = sizeof(info);
+    if (sysctl(mib, 4, &info, &size, nullptr, 0) != 0 || size == 0) return {};
+    const auto &start = info.kp_proc.p_starttime;
+    return std::to_string(static_cast<long long>(start.tv_sec)) + "." + std::to_string(static_cast<long long>(start.tv_usec));
+#else
     std::ifstream in("/proc/" + std::to_string(pid) + "/stat"); std::string line; std::getline(in, line);
     if (line.empty()) return {}; auto end = line.rfind(')'); std::istringstream fields(line.substr(end+2));
     std::string field; for (int i=3; i<=22; ++i) fields >> field; return field;
+#endif
 #endif
 }
 #ifdef _WIN32
@@ -170,8 +184,8 @@ class Manager {
     }
 public:
     explicit Manager(const fs::path &path):config_path_(path) {
-#if !defined(_WIN32) && !defined(__linux__)
-        if(!path.empty()) throw std::invalid_argument("Local training ownership currently supports Windows and Linux");
+#if !defined(_WIN32) && !defined(__linux__) && !defined(__APPLE__)
+        if(!path.empty()) throw std::invalid_argument("Local training ownership currently supports Windows, Linux and macOS");
 #endif
         if (!path.empty()) {
             auto c=config(); const auto root=json::string(c,"run_root");
