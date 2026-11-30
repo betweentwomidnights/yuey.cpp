@@ -423,6 +423,11 @@ void write_training_runtime(const fs::path & bin, const fs::path & models_dir, c
     };
     const char * base = base_encoding == "q4_k_m" || (base_encoding == "auto" && !installed("yue2-3.6B-v1.0-BF16.gguf"))
         ? "yue2-3.6B-v1.0-Q4_K_M.gguf" : "yue2-3.6B-v1.0-BF16.gguf";
+    // models.sh/models.cmd install the transcriber under its release name; the
+    // Python setup used the converter's earlier name. Take either, preferring
+    // the release name, so an error names the file the downloaders install.
+    const char * transcriber = installed("sheetsage2-mert2-f16.gguf") && !installed("sheetsage2-mert2-0.7B-v1.0-F16.gguf")
+        ? "sheetsage2-mert2-f16.gguf" : "sheetsage2-mert2-0.7B-v1.0-F16.gguf";
     const auto model = [&](const char * name) {
         std::vector<fs::path> found;
         if (fs::is_directory(models_dir)) {
@@ -441,7 +446,7 @@ void write_training_runtime(const fs::path & bin, const fs::path & models_dir, c
 #endif
         {"threads", I(6)},
         {"models", make({{"base", model(base)}, {"vae", model("yue2-vae-v1.0-F16.gguf")},
-                         {"semantic", model("yue2-semantic-tokenizer-0.7B-v1.0-F16.gguf")}, {"transcriber", model("sheetsage2-mert2-f16.gguf")},
+                         {"semantic", model("yue2-semantic-tokenizer-0.7B-v1.0-F16.gguf")}, {"transcriber", model(transcriber)},
                          {"tokenizer", model("yue2-qwen.tiktoken")}, {"companion", model("yue2-instrumental-cot-full-v1.0-F16-LoRA.gguf")}})}});
     save(out, config);
     std::cout << "Start yue2-server with --training-config " << resolved_path(out) << std::endl;
