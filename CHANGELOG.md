@@ -1,6 +1,6 @@
 # changelog
 
-## unreleased
+## v0.3.7
 
 **a recording shorter than the training window no longer stops the run.**
 every recording had to be at least as long as the window, so one short
