@@ -44,7 +44,7 @@ public:
         handle_=CreateFileW((root/"admission.lock").c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
         if(handle_==INVALID_HANDLE_VALUE) throw std::runtime_error("Training registry is busy; retry shortly");
 #else
-        handle_=open((root/"admission.lock").c_str(),O_CREAT|O_RDWR,0600);
+        handle_=open((root/"admission.lock").c_str(),O_CREAT|O_RDWR|O_CLOEXEC,0600);
         if(handle_<0) throw std::runtime_error("Cannot open training registry lock");
         if(flock(handle_,LOCK_EX|LOCK_NB)!=0) { close(handle_); handle_=-1; throw std::runtime_error("Training registry is busy; retry shortly"); }
 #endif
@@ -162,8 +162,14 @@ inline unsigned long launch(const fs::path &program, const fs::path &run, const 
         throw std::runtime_error("Cannot launch yue2-train-run; check bin in --training-config");
     CloseHandle(process.hThread); CloseHandle(process.hProcess); return process.dwProcessId;
 #else
+    // The worker must inherit none of the server's descriptors: holding the
+    // registry lock would refuse every later stop and resume, and holding the
+    // listening socket would keep the port bound after the server exits.
+    // Windows passes no handles (bInheritHandles FALSE); here the child closes
+    // everything above stderr itself, with only async-signal-safe calls.
+    long limit=sysconf(_SC_OPEN_MAX); if(limit<0 || limit>65536) limit=65536;
     const pid_t pid=fork(); if(pid<0) throw std::runtime_error("Cannot fork training worker");
-    if(pid==0) { chdir(cwd.c_str()); execl(program.c_str(),program.c_str(),"workflow","--run",run.c_str(),"--action",action.c_str(),nullptr); _exit(127); }
+    if(pid==0) { for(int fd=3; fd<limit; ++fd) close(fd); chdir(cwd.c_str()); execl(program.c_str(),program.c_str(),"workflow","--run",run.c_str(),"--action",action.c_str(),nullptr); _exit(127); }
     return pid;
 #endif
 }

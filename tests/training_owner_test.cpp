@@ -1,6 +1,7 @@
 #include "server/training.h"
 #include "training/process.h"
 #include <cassert>
+#include <chrono>
 #include <iostream>
 
 int main() {
@@ -57,6 +58,37 @@ int main() {
     const auto stacked=json::parse(R"({"format":"yue2-trained-style-v1","companion":{"name":"common.gguf"},"settings":{"family":"dora"}})");
     assert(!training::trained_without_companion(stacked) && !training::refuses_companion_stack(stacked));
     assert(!training::trained_without_companion(json::parse(R"({"format":"other","companion":null})")));
+#ifndef _WIN32
+    {
+        // A worker inherits none of the server's descriptors. Launched while
+        // the registry lock is held (as every admission does), it must not keep
+        // the lock, or every later stop and resume is refused while it runs; nor
+        // an ordinary descriptor such as the listening socket.
+        const auto worker=root/"worker.sh";
+        training::write(worker,"#!/bin/sh\nsleep 3\n");
+        fs::permissions(worker,fs::perms::owner_all);
+        int ends[2]; assert(pipe(ends)==0); // inheritable, like accept()'s sockets
+        pid_t child=0;
+        {
+            training::RegistryLock held(root/"runs");
+            child=static_cast<pid_t>(training::launch(worker,root/"runs/live","train",root));
+        }
+        // The child closes them after fork; give it a moment, then the lock
+        // must be free although the worker sleeps on.
+        bool free_again=false;
+        for(int tries=0; tries<40 && !free_again; ++tries) {
+            try { training::RegistryLock again(root/"runs"); free_again=true; }
+            catch(const std::runtime_error &) { usleep(50000); }
+        }
+        assert(free_again); // the worker kept the registry lock
+        close(ends[1]);
+        const auto start=std::chrono::steady_clock::now();
+        char byte=0; assert(read(ends[0],&byte,1)==0); // EOF now, not when the worker exits
+        assert(std::chrono::steady_clock::now()-start<std::chrono::seconds(2));
+        close(ends[0]);
+        int status=0; assert(waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==0);
+    }
+#endif
     assert(fs::canonical(root).parent_path()==fs::canonical(fs::temp_directory_path()));
     fs::remove_all(root);
     std::cout<<"Training owner adoption, stop and PID-reuse guards passed\n";

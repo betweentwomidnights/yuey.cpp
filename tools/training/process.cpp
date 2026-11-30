@@ -304,6 +304,10 @@ pid_t spawn(const std::filesystem::path & program, const std::vector<std::string
     int status_pipe[2];
     if (pipe(status_pipe) != 0) return -1;
     fcntl(status_pipe[1], F_SETFD, FD_CLOEXEC);
+    // A stage inherits nothing but its standard streams and the exec status
+    // pipe: not this process's logs and pipes, nor anything it inherited.
+    long limit = sysconf(_SC_OPEN_MAX);
+    if (limit < 0 || limit > 65536) limit = 65536;
     const pid_t child = fork();
     if (child < 0) { close(status_pipe[0]); close(status_pipe[1]); return -1; }
     if (child == 0) {
@@ -312,6 +316,7 @@ pid_t spawn(const std::filesystem::path & program, const std::vector<std::string
         if (null >= 0) dup2(null, STDIN_FILENO);
         dup2(output_fd, STDOUT_FILENO);
         dup2(error_fd >= 0 ? error_fd : null, STDERR_FILENO);
+        for (int fd = 3; fd < limit; ++fd) if (fd != status_pipe[1]) close(fd);
         if (!cwd.empty() && chdir(cwd.c_str()) != 0) { const char failed = 1; (void)!write(status_pipe[1], &failed, 1); _exit(127); }
         std::vector<char *> argv{const_cast<char *>(program.c_str())};
         for (const auto & argument : arguments) argv.push_back(const_cast<char *>(argument.c_str()));
