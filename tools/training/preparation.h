@@ -54,6 +54,12 @@ constexpr long long max_ar_positions = 24576;
 // keeps its windows. A vocal segment always counts: it also trains score-free.
 server::json::Value song_start_examples(const server::json::Value & windows, const server::json::Value & openings);
 
+// How many frames a recording's AR opening holds, or 0 for none. A song-start
+// run gives one to a recording longer than the window (its first ar_frames,
+// the whole song when shorter) and to one shorter than the window (all of
+// it), which has no window of its own.
+long long opening_frames(long long real_frames, long long window_frames, long long ar_frames, bool song_start);
+
 server::json::Value song_start_dataset(const server::json::Value & rows, const server::json::Value & ar_seconds,
                                        const server::json::Value & tools);
 

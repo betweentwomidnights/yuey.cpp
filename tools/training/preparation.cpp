@@ -272,6 +272,12 @@ json::Value song_start_examples(const json::Value & windows, const json::Value &
     return output;
 }
 
+long long opening_frames(long long real_frames, long long window_frames, long long ar_frames, bool song_start) {
+    if (!song_start || real_frames <= 0) return 0;
+    const auto length = std::min(ar_frames, real_frames);
+    return length > window_frames || real_frames < window_frames ? length : 0;
+}
+
 json::Value song_start_dataset(const json::Value & rows, const json::Value & ar_seconds, const json::Value & tools) {
     // Inference plans a whole song from its full lyrics and renders it from
     // the start, so a vocal recording's AR examples are its opening window,
@@ -398,15 +404,18 @@ void prepare_scores(const fs::path & config_path) {
         const auto metadata = caption_metadata(text(source, "caption"));
         const auto real_frames = std::min(integer(member(source, "frames")),
                                           static_cast<long long>(std::floor(number(member(source, "seconds")) * 25)));
-        for (const auto start : window_starts(real_frames, window_frames, metadata.bpm)) planned.push_back({&source, metadata, start, window_frames, false});
-        const auto length = std::min(ar_frames, real_frames);
-        if (song_start && length > window_frames) openings.push_back({&source, metadata});
+        // A recording shorter than the window has no window; it trains AR
+        // on its whole length as an opening, padded like any shorter one.
+        if (real_frames >= window_frames) {
+            for (const auto start : window_starts(real_frames, window_frames, metadata.bpm)) planned.push_back({&source, metadata, start, window_frames, false});
+        }
+        if (opening_frames(real_frames, window_frames, ar_frames, song_start) > 0) openings.push_back({&source, metadata});
     }
     const auto windows = planned.size();
     for (const auto & [source, metadata] : openings) {
         const auto real_frames = std::min(integer(member(*source, "frames")),
                                           static_cast<long long>(std::floor(number(member(*source, "seconds")) * 25)));
-        planned.push_back({source, metadata, 0, std::min(ar_frames, real_frames), true});
+        planned.push_back({source, metadata, 0, opening_frames(real_frames, window_frames, ar_frames, true), true});
     }
     SourceAudio decoded;
     auto rows = json::array(), opened = json::array();
