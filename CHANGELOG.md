@@ -1,5 +1,13 @@
 # changelog
 
+## v0.3.9
+
+**ggml moves to `4789417a`,** which adds the `GGML_METAL_N_CB` environment
+variable: how many command buffers a Metal backend splits each graph into.
+iOS fails a command buffer that holds the GPU too long, and stems.cpp needed
+it on an iPhone. yuey.cpp doesn't set it and the default stays 1, so nothing
+changes at runtime.
+
 ## v0.3.8
 
 **training runs on macOS with Metal.** validated on an Apple M4: a real run
