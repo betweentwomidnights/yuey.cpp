@@ -41,7 +41,7 @@ inline ggml_tensor *dense_attention(ggml_context *ctx, ggml_tensor *q, ggml_tens
 // Query rows [first, first + rows): q [D, heads, rows], k and v
 // [D, kv_heads, first + rows]. key_penalty [first + rows, 1] holds
 // kAttentionPenalty at masked padding keys, row_real [1, rows] 1 at rows that
-// mask them (0 at padding rows). Causality comes from diag_mask_inf.
+// mask them (0 at padding rows). A shifted upper triangle masks future keys.
 inline ggml_tensor *attention_rows(ggml_context *ctx, ggml_tensor *q, ggml_tensor *k,
                                    ggml_tensor *v, ggml_tensor *key_penalty,
                                    ggml_tensor *row_real, int64_t first) {
@@ -49,9 +49,14 @@ inline ggml_tensor *attention_rows(ggml_context *ctx, ggml_tensor *q, ggml_tenso
     if (keys != first + rows || v->ne[2] != keys || key_penalty->ne[0] != keys ||
         row_real->ne[1] != rows)
         throw std::invalid_argument("attention row block shape mismatch");
-    auto *mask = ggml_diag_mask_inf(
-        ctx, ggml_mul(ctx, ggml_repeat_4d(ctx, key_penalty, keys, rows, 1, 1), row_real),
-        int(first));
+    auto *padding = ggml_mul(ctx, ggml_repeat_4d(ctx, key_penalty, keys, rows, 1, 1), row_real);
+    auto *future = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rows, rows);
+    future = ggml_tri(ctx, ggml_fill_inplace(ctx, future, -INFINITY), GGML_TRI_TYPE_UPPER);
+    // Columns before this block are visible to all its query rows.
+    if (first > 0) {
+        future = ggml_pad_ext(ctx, future, int(first), 0, 0, 0, 0, 0, 0, 0);
+    }
+    auto *mask = ggml_add(ctx, padding, future);
     q = ggml_permute(ctx, q, 0, 2, 1, 3);
     k = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3));
     v = ggml_cont(ctx, ggml_permute(ctx, v, 0, 2, 1, 3));
