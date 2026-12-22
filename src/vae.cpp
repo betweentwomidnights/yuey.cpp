@@ -1,6 +1,7 @@
 #include "yue2/vae.h"
 
 #include "gguf_model.h"
+#include "vae_snake.h"
 
 #include "ggml-backend.h"
 #include "ggml.h"
@@ -50,17 +51,6 @@ ggml_tensor * channel_row(ggml_context * context, ggml_tensor * value) {
     return ggml_reshape_2d(context, value, 1, ggml_nelements(value));
 }
 
-ggml_tensor * snake_beta(
-    ggml_context * context,
-    ggml_tensor * input,
-    ggml_tensor * alpha_log,
-    ggml_tensor * beta_log) {
-    auto * alpha = ggml_exp(context, channel_row(context, alpha_log));
-    auto * beta = ggml_exp(context, channel_row(context, beta_log));
-    auto * sine = ggml_sin(context, ggml_mul(context, input, alpha));
-    return ggml_add(context, input, ggml_div(context, ggml_sqr(context, sine), beta));
-}
-
 ggml_tensor * conv1d(
     ggml_context * context,
     ggml_tensor * input,
@@ -101,14 +91,11 @@ ggml_tensor * conv_transpose1d(
 ggml_tensor * residual_unit(
     ggml_context * context,
     detail::GgufModel & model,
+    const detail::SnakeFactors & snakes,
     ggml_tensor * input,
     const std::string & prefix,
     int dilation) {
-    auto * hidden = snake_beta(
-        context,
-        input,
-        model.get(prefix + ".layers.0.alpha"),
-        model.get(prefix + ".layers.0.beta"));
+    auto * hidden = snakes.apply(context, input, prefix + ".layers.0");
     hidden = conv1d(
         context,
         hidden,
@@ -117,11 +104,7 @@ ggml_tensor * residual_unit(
         1,
         3 * dilation,
         dilation);
-    hidden = snake_beta(
-        context,
-        hidden,
-        model.get(prefix + ".layers.2.alpha"),
-        model.get(prefix + ".layers.2.beta"));
+    hidden = snakes.apply(context, hidden, prefix + ".layers.2");
     hidden = conv1d(
         context,
         hidden,
@@ -136,6 +119,7 @@ ggml_tensor * residual_unit(
 ggml_tensor * decode_graph(
     ggml_context * context,
     detail::GgufModel & model,
+    const detail::SnakeFactors & snakes,
     ggml_tensor * latents) {
     auto * hidden = conv1d(
         context,
@@ -147,11 +131,7 @@ ggml_tensor * decode_graph(
         1);
     for (int block = 0; block < 6; ++block) {
         const std::string prefix = "decoder.layers." + std::to_string(block + 1);
-        hidden = snake_beta(
-            context,
-            hidden,
-            model.get(prefix + ".layers.0.alpha"),
-            model.get(prefix + ".layers.0.beta"));
+        hidden = snakes.apply(context, hidden, prefix + ".layers.0");
         hidden = conv_transpose1d(
             context,
             hidden,
@@ -163,16 +143,13 @@ ggml_tensor * decode_graph(
             hidden = residual_unit(
                 context,
                 model,
+                snakes,
                 hidden,
                 prefix + ".layers." + std::to_string(residual + 2),
                 dilations[static_cast<std::size_t>(residual)]);
         }
     }
-    hidden = snake_beta(
-        context,
-        hidden,
-        model.get("decoder.layers.7.alpha"),
-        model.get("decoder.layers.7.beta"));
+    hidden = snakes.apply(context, hidden, "decoder.layers.7");
     return conv1d(
         context,
         hidden,
@@ -217,6 +194,8 @@ public:
                 throw std::runtime_error("[yue2:vae] decoder upsample tensor mismatch");
             }
         }
+
+        snakes = std::make_unique<detail::SnakeFactors>(model, "decoder.", 0.0f);
 
         ggml_backend_t backends[] = {model.backend(), nullptr};
         std::size_t backend_count = 1;
@@ -319,7 +298,7 @@ private:
         ggml_set_input(input);
         ggml_set_name(input, "yue2.vae.latents");
         auto * convolution_input = ggml_cont(context.get(), ggml_transpose(context.get(), input));
-        auto * planar_output = decode_graph(context.get(), model, convolution_input);
+        auto * planar_output = decode_graph(context.get(), model, *snakes, convolution_input);
         // GGML's [samples,channels] storage is channel-planar. Transpose once
         // on the selected backend so the public buffer is ordinary interleaved
         // stereo PCM without a second host-side copy.
@@ -359,6 +338,7 @@ private:
     }
 
     detail::GgufModel model;
+    std::unique_ptr<detail::SnakeFactors> snakes;
     ggml_backend_t cpu_backend = nullptr;
     ggml_backend_sched_t scheduler = nullptr;
     std::mutex inference_mutex;
