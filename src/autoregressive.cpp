@@ -759,6 +759,7 @@ public:
         const std::vector<float> & noise,
         std::uint32_t ode_steps,
         float start_noise_level,
+        const std::vector<float> & known,
         const AutoregressiveControl & control);
 
     // Scratch for the per-call ggml context. Building a graph needs room for
@@ -1048,6 +1049,7 @@ std::vector<float> AutoregressiveState::solve_flow_chunk(
     const std::vector<float> & noise,
     std::uint32_t ode_steps,
     float start_noise_level,
+    const std::vector<float> & known,
     const AutoregressiveControl & control) {
     if(conditioning_only)throw ar_error("conditioning-only model cannot synthesize audio");
     std::lock_guard<std::mutex> lock(mutex);
@@ -1088,6 +1090,13 @@ std::vector<float> AutoregressiveState::solve_flow_chunk(
             2.0 * kLayers * kKvHeads * kHeadDim * sizeof(ggml_fp16_t) *
                 static_cast<double>(ar_cache.rows()) / 1048576.0);
     }
+    // Known frames sit exactly on their own path between noise and latent,
+    // whatever velocity the model gives them.
+    const auto hold_known = [&](std::vector<float> & values, double t) {
+        for (std::size_t index = 0; index < known.size(); ++index) {
+            values[index] = static_cast<float>((1.0 - t) * known[index] + t * noise[index]);
+        }
+    };
     auto state = noise;
     const double dt = start_noise_level / static_cast<double>(ode_steps);
     for (std::uint32_t step = 0; step < ode_steps; ++step) {
@@ -1100,11 +1109,13 @@ std::vector<float> AutoregressiveState::solve_flow_chunk(
         for (std::size_t index = 0; index < state.size(); ++index) {
             midpoint[index] = state[index] - first[index] * static_cast<float>(dt / 2.0);
         }
+        hold_known(midpoint, t - dt / 2.0);
         const auto second = graph.velocity(
             midpoint, static_cast<float>(logit_clamped(t - dt / 2.0)));
         for (std::size_t index = 0; index < state.size(); ++index) {
             state[index] -= second[index] * static_cast<float>(dt);
         }
+        hold_known(state, step + 1 == ode_steps ? 0.0 : t - dt);
         if (control.on_progress) control.on_progress(step + 1, ode_steps);
     }
     return state;
@@ -1487,6 +1498,17 @@ std::vector<float> AutoregressiveModel::synthesize_latents(
         !std::isfinite(options.start_noise_level) || options.start_noise_level <= 0 || options.start_noise_level > 1) {
         throw std::invalid_argument("invalid YuE2 flow synthesis request");
     }
+    if (!options.known_latents.empty() &&
+        (options.known_latents.size() % 64 != 0 || options.known_latents.size() > noise.size() ||
+         options.start_noise_level != 1.0F)) {
+        throw std::invalid_argument(
+            "YuE2 known latents must be whole 64-channel frames, no more than the song, from full noise");
+    }
+    for (const auto value : options.known_latents) {
+        if (!std::isfinite(value)) {
+            throw std::invalid_argument("YuE2 known latents contain a non-finite value");
+        }
+    }
     for (const auto token : generation_prefix) {
         if (token < 0 || token >= kGenerationVocabSize) {
             throw std::invalid_argument("YuE2 generation prefix token is out of range");
@@ -1527,6 +1549,11 @@ std::vector<float> AutoregressiveModel::synthesize_latents(
         const auto noise_begin = noise.begin() + static_cast<std::ptrdiff_t>(begin * 64);
         const auto noise_end = noise.begin() + static_cast<std::ptrdiff_t>(end * 64);
         const std::vector<float> chunk_noise(noise_begin, noise_end);
+        const auto known_begin = std::min(begin * 64, options.known_latents.size());
+        const auto known_end = std::min(end * 64, options.known_latents.size());
+        const std::vector<float> chunk_known(
+            options.known_latents.begin() + static_cast<std::ptrdiff_t>(known_begin),
+            options.known_latents.begin() + static_cast<std::ptrdiff_t>(known_end));
         AutoregressiveControl chunk_control;
         chunk_control.should_cancel = control.should_cancel;
         if (control.on_progress) {
@@ -1539,7 +1566,7 @@ std::vector<float> AutoregressiveModel::synthesize_latents(
             };
         }
         auto chunk = state_->solve_flow_chunk(
-            ar_tokens, chunk_noise, options.ode_steps, options.start_noise_level, chunk_control);
+            ar_tokens, chunk_noise, options.ode_steps, options.start_noise_level, chunk_known, chunk_control);
         output.insert(output.end(), chunk.begin(), chunk.end());
         ++chunk_index;
     }

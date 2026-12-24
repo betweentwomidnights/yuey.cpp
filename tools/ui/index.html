@@ -239,6 +239,7 @@
               <div id="continue-bars-field" hidden><label for="continue-bars">new bars</label><input id="continue-bars" type="number" min="4" max="256" value="8"></div>
             </div>
             <div class="help" id="continue-length-help">yuey decides when the continued composition is complete.</div>
+            <label class="adapter-setting" id="splice-source-field" hidden><input id="splice-source" type="checkbox"><span><b>keep my recording</b><small>experimental. puts your audio back over the opening and renders the new music from it. off, the opening is yuey's own version of it.</small></span></label>
           </div>
           <div class="actions"><button id="transform-run" class="primary">transcribe + remix</button><button id="transcribe" class="secondary">transcribe only</button></div>
           <div class="status" id="transform-status"><div class="status-head"><b id="transform-stage">queued</b><span id="transform-percent">0%</span></div><div class="bar"><i id="transform-bar"></i></div><div class="help" id="transform-detail"></div></div>
@@ -438,8 +439,9 @@
       $(id).setAttribute('aria-pressed', String(active));
     }
     $('continue-method-audio').disabled = !audioAvailable;
+    $('splice-source-field').hidden = !audio;
     $('continue-method-help').textContent = audio
-      ? "opt-in: extends the source's semantic audio tokens as well as its score. continuity is stronger, but the complete result is reconstructed and may lose fidelity."
+      ? "opt-in: extends the source's semantic audio tokens as well as its score. continuity is stronger, but the complete result is reconstructed and may lose fidelity unless you keep your recording."
       : ($('style-lora').value ? 'style adapters use score continuation: the source supplies the composition and the selected adapter supplies the sound palette.' : 'transcribes the composition and renders a fresh continuation from its score. this is the default because it avoids real-audio codec loss.');
     if (state.transformMode === 'continue') {
       $('transform-run').textContent = audio ? 'continue from audio' : 'continue from score';
@@ -1135,7 +1137,8 @@
     const adapters = [result.meta?.instrumental_adapter ? 'instrumental adapter' : '', result.meta?.continuation_adapter ? 'real-audio adapter' : '', ...(result.meta?.render_loras || []).map(x => `${x.name} × ${x.strength}`)].filter(Boolean);
     const adapterText = adapters.length ? ` · ${adapters.join(' + ')}` : ' · no automatic adapter';
     const sampling = result.meta?.ode_steps ? ` · temp ${result.meta.temperature} · ${result.meta.ode_steps} decoder steps` : '';
-    const meta = `${Number(result.meta?.duration || 0).toFixed(1)} sec${bars} · seed ${result.seed} · ${result.encoding || result.meta?.encoding || state.encoding}${adapterText}${sampling}${warning}`;
+    const kept = result.meta?.splice?.splice_applied ? ` · your audio to ${Number(result.meta.splice.splice_end_seconds).toFixed(1)} sec` : '';
+    const meta = `${Number(result.meta?.duration || 0).toFixed(1)} sec${kept}${bars} · seed ${result.seed} · ${result.encoding || result.meta?.encoding || state.encoding}${adapterText}${sampling}${warning}`;
     if (destination === 'transform') {
       $('remix-player').src = wavUrl; $('save-remix').href = wavUrl;
       $('remix-audio').hidden = false; $('save-remix').hidden = false;
@@ -1259,6 +1262,7 @@
       } else {
         const result = await run('/continue', {
           ...transcription, ...remixControls(), ...continuationRequestLength(),
+          splice_source: $('splice-source').checked,
           use_continuation_adapter: state.audioContinuationAdapterEnabled !== false
         }, 'transform');
         addDownloads(result.midi_files);

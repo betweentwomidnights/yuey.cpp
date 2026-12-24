@@ -49,6 +49,12 @@ struct FlowOptions {
     // Integrate from this noise fraction to zero. Caller-supplied state must
     // already be mixed at this fraction; 1 retains ordinary generation.
     float start_noise_level = 1.0F;
+    // Row-major [frames,64] VAE latents already decided for the opening, such
+    // as a continuation's source audio. The solver holds those frames to them
+    // at every step, so the frames after continue that recording rather than
+    // the model's own rendering of its codes. They are returned unchanged.
+    // No more frames than the song, and only with start_noise_level 1.
+    std::vector<float> known_latents;
 };
 
 struct FrozenNarConditioning {

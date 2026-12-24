@@ -4,6 +4,7 @@
 // /poll_status/<id>, the same contract sa3-server and the gary4local Python
 // services expose to gary4juce. See docs/server.md.
 #include "yue2/audio.h"
+#include "yue2/continuation_splice.h"
 #include "yue2/generation_pipeline.h"
 #include "yue2/mert2_encoder.h"
 #include "yue2/runtime_info.h"
@@ -685,6 +686,12 @@ struct Job {
     yue2::audio::MonoAudio input;
     yue2::TranscriptionOptions transcription;
     std::uint32_t continuation_bars = 0;
+    // /continue: the upload in its own channels, spliced back over the rebuilt
+    // opening, and whether the flow is held to its latents on the way there.
+    yue2::audio::PcmAudio source;
+    bool splice_source = false;
+    bool anchor_source = false;
+    yue2::ContinuationSpliceOptions splice_options;
     bool keep_models = false;
     std::string audio_format = "wav";      // always concrete once parsed
     std::string inbound_format;             // the upload's container, when there is one
@@ -711,6 +718,8 @@ struct Job {
     std::size_t semantic_prefix_frames = 0;
     bool instrumental_adapter = false;
     bool continuation_adapter = false;
+    yue2::ContinuationSpliceResult splice;
+    std::size_t anchored_frames = 0;
     bool abc_truncated = false;
     bool abc_repaired = false;
     bool semantic_truncated = false;
@@ -928,6 +937,7 @@ private:
             "\"vocal_rest_experiment\":true,"
             "\"instrumental_methods\":[\"transfer\",\"rest\"],"
             "\"score_editing\":true,\"score_aligned_generation\":true,\"score_sampling\":true,"
+            "\"continuation_splice\":true,"
             "\"model_downloads\":false," + kAudioFormatsJson + "," + kScoreTransformsJson +
             "},\"devices\":[";
         for (std::size_t index = 0; index < devices.size(); ++index) {
@@ -1031,6 +1041,7 @@ private:
                 throw std::invalid_argument(std::string("audio_data is not a readable WAV or FLAC: ") + error.what());
             }
             if (job->input.samples.empty()) throw std::invalid_argument("audio_data contains no samples");
+            if (kind == JobKind::continue_audio) parse_splice(root, *job, upload);
             job->transcription.melody_only = melody_only(first_string(root, {"transcription_mode", "mode"}));
             // A clip sent here nearly always starts on bar one, but SheetSage2's
             // tracker often finds its first downbeat late, and the lead-in became
@@ -1061,6 +1072,33 @@ private:
         if (kind != JobKind::transcribe) body += ",\"seed\":" + std::to_string(job->song.seed);
         body += ",\"status\":\"queued\"}";
         return yue2::server::json_response(std::move(body));
+    }
+
+    // Named as in sa3.cpp, so a client's controls carry over. Off unless asked
+    // for: without it /continue returns the model's whole render.
+    static void parse_splice(
+        const json::Value & root, Job & job, const std::vector<std::uint8_t> & upload) {
+        job.splice_source = json::boolean(root, "splice_source", false);
+        job.anchor_source = json::boolean(root, "anchor_source", job.splice_source);
+        auto & options = job.splice_options;
+        // An anchored render is already at the source's level, so the source
+        // goes back exactly as sent; only an unanchored one needs matching.
+        options.gain_match = json::boolean(root, "splice_gain_match", !job.anchor_source);
+        options.crossfade_seconds = json::number(root, "splice_xfade", options.crossfade_seconds);
+        options.overlap_seconds = json::number(root, "mask_overlap", options.overlap_seconds);
+        if (!(options.crossfade_seconds >= 0.0) || options.crossfade_seconds > 1.0) {
+            throw std::invalid_argument("splice_xfade must be in [0, 1] seconds");
+        }
+        if (!(options.overlap_seconds >= 0.0) || options.overlap_seconds > 10.0) {
+            throw std::invalid_argument("mask_overlap must be in [0, 10] seconds");
+        }
+        if (!job.splice_source && !job.anchor_source) return;
+        // Beyond stereo, the mono downmix the models already hear stands in.
+        if (yue2::audio::audio_info(upload.data(), upload.size()).channels > 2) {
+            job.source = {job.input.samples, job.input.sample_rate, 1};
+        } else {
+            job.source = yue2::audio::decode_audio_pcm(upload.data(), upload.size());
+        }
     }
 
     // A continuation keeps every source bar, and a cover is as long as its
@@ -1488,6 +1526,7 @@ private:
                     ",\"encoding\":" + json::quote(job.encoding) +
                     ",\"instrumental_adapter\":" + json_bool(job.instrumental_adapter) +
                     ",\"continuation_adapter\":" + json_bool(job.continuation_adapter) +
+                    (job.kind == JobKind::continue_audio ? splice_json(job) : std::string()) +
                     ",\"render_loras\":" + loras_json(job.render_loras) +
                     ",\"temperature\":" + real(job.run.generation.semantic.temperature) +
                     ",\"ode_steps\":" + std::to_string(job.run.flow.ode_steps) +
@@ -1502,6 +1541,17 @@ private:
         body += "}";
         if (consume && job.done()) jobs_.erase(found);
         return yue2::server::json_response(std::move(body));
+    }
+
+    // What was done, after any clamping, under sa3.cpp's names.
+    static std::string splice_json(const Job & job) {
+        return ",\"splice\":{\"splice_applied\":" + json_bool(job.splice.applied) +
+            ",\"splice_end_seconds\":" + real(job.splice.end_seconds) +
+            ",\"splice_xfade_applied\":" + real(job.splice.crossfade_seconds) +
+            ",\"splice_gain\":" + real(job.splice.source_gain) +
+            ",\"mask_overlap\":" + real(job.splice.overlap_seconds) +
+            ",\"output_gain\":" + real(job.splice.output_gain) +
+            ",\"source_anchored\":" + json_bool(job.anchored_frames != 0) + "}";
     }
 
     std::string queue_status_locked(const Job & job) const {
@@ -1802,10 +1852,40 @@ private:
             throw std::runtime_error("real-audio tokenizer produced no continuation frames");
         }
         job.semantic_prefix_frames = job.song.semantic_prefix.size();
+        if (job.anchor_source) anchor_continuation(job);
         update(
             job, "tokenizing", "semantic-prefix", 25,
             static_cast<std::uint32_t>(job.semantic_prefix_frames),
             static_cast<std::uint32_t>(job.semantic_prefix_frames));
+    }
+
+    // Encodes the source for the flow to hold to. The semantic codes carry the
+    // notes but not the recording, so without this the model performs the
+    // opening again in its own sound and level, and the new music follows that
+    // performance instead of the source. Runs before the generator loads.
+    void anchor_continuation(Job & job) {
+        job.source = yue2::conform_continuation_source(job.source, 48000, 2);
+        const auto samples = static_cast<std::int64_t>(job.source.interleaved_samples.size() / 2);
+        const double opening = std::min(
+            samples / 48000.0, job.semantic_prefix_frames / kSemanticTokensPerSecond);
+        const auto handoff = yue2::continuation_handoff_seconds(
+            opening, job.splice_options.overlap_seconds);
+        yue2::VaeRuntimeOptions options;
+        options.device = configuration_.device;
+        options.threads = configuration_.threads;
+        yue2::VaeEncodeControl control;
+        control.should_cancel = [&job]() { return job.cancel.load(); };
+        yue2::VaeEncoder encoder(
+            resolve_generation(configuration_, job.encoding).vae.string(), options);
+        auto latents = encoder.encode(job.source.interleaved_samples.data(), samples, 2, control);
+        // Up to the frame holding the handoff, so the crossfade is between the
+        // source and its own reconstruction.
+        const auto frames = std::min(
+            {static_cast<std::size_t>(std::ceil(handoff * kSemanticTokensPerSecond)),
+             latents.size() / 64, job.semantic_prefix_frames});
+        latents.resize(frames * 64);
+        job.anchored_frames = frames;
+        job.run.flow.known_latents = std::move(latents);
     }
 
     void generate(Job & job) {
@@ -1842,6 +1922,12 @@ private:
             generator_.reset();
             generator_loaded_.store(false);
         }
+        if (job.splice_source) {
+            job.splice = yue2::splice_continuation_source(
+                song.audio, job.source,
+                song.semantic_prefix_frames / kSemanticTokensPerSecond, job.splice_options);
+        }
+        job.source = {};
         const auto & audio = song.audio;
         const auto bytes = job.audio_format == "flac"
             ? encode_flac_pcm16(audio.interleaved_samples, audio.sample_rate, audio.channels)
@@ -1955,6 +2041,7 @@ private:
         job.error = message;
         job.cancelled = job.cancel.load();
         job.input = {};
+        job.source = {};
         job.finished = std::chrono::steady_clock::now();
         log_timeline_locked(job);
     }
