@@ -34,6 +34,10 @@ struct DeviceInfo {
 const char *device_type_name(DeviceType type) noexcept;
 std::vector<DeviceInfo> available_devices();
 
+// The accelerator that models loaded with this device request use, with its
+// memory as it stands now. Empty when they run on the CPU.
+std::optional<DeviceInfo> inference_device(const std::string &requested = {});
+
 // A metadata-only model entry. New GGUFs are classified by yue2.component and
 // yue2.quantization.encoding/general.file_type; the filename fallback keeps
 // pre-v1.0 local conversions usable.

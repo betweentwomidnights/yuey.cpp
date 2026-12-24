@@ -73,10 +73,12 @@ inline void load_dynamic_backends_once() {
     (void) loaded;
 }
 
-inline ggml_backend_t make_backend(
+// The accelerator make_backend() opens for this request, or null for the CPU.
+// Callers that need a device's free memory before loading anything use it too,
+// so both always mean the same card.
+inline ggml_backend_dev_t select_accelerator(
     const char * requested_device = nullptr,
-    int cpu_threads = 0,
-    bool announce = true) {
+    std::string * explicit_selector = nullptr) {
     load_dynamic_backends_once();
     std::string request = requested_device ? requested_device : "";
     if (request.empty()) {
@@ -89,79 +91,88 @@ inline ggml_backend_t make_backend(
     }
     const bool request_cpu = normalized_request == "cpu";
     const bool request_accelerator = !request.empty() && normalized_request != "auto" && !request_cpu;
+    if (request_cpu) return nullptr;
 
-    ggml_backend_t backend = nullptr;
-    if (!request_cpu) {
-        std::vector<ggml_backend_dev_t> devices;
-        for (std::size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-            auto * device = ggml_backend_dev_get(i);
-            const auto type = ggml_backend_dev_type(device);
-            if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-                devices.push_back(device);
-            }
+    std::vector<ggml_backend_dev_t> devices;
+    for (std::size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        auto * device = ggml_backend_dev_get(i);
+        const auto type = ggml_backend_dev_type(device);
+        if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            devices.push_back(device);
         }
+    }
 
-        ggml_backend_dev_t selected = nullptr;
-        const char * selector = std::getenv("YUE2_GPU");
-        if ((!selector || !*selector) && request_accelerator) selector = request.c_str();
-        const bool explicit_accelerator = selector && *selector;
-        if (selector && *selector) {
-            char * end = nullptr;
-            const long index = std::strtol(selector, &end, 10);
-            if (end && *end == '\0' && index >= 0 && static_cast<std::size_t>(index) < devices.size()) {
-                selected = devices[static_cast<std::size_t>(index)];
-            } else {
-                std::string needle = selector;
-                for (char & c : needle) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                // A backend name matches every device that backend drives. Vulkan
-                // on a hybrid laptop enumerates the integrated GPU first, so taking
-                // the first match put "vulkan" on the iGPU beside an idle RTX card.
-                // Among the matches, prefer a discrete GPU, then the larger one --
-                // the same rule the automatic choice below applies.
-                std::size_t best_memory = 0;
-                for (auto * device : devices) {
-                    // The backend's own name too, so "cuda" finds CUDA0 and "vulkan"
-                    // finds Vulkan0. Metal registers as "MTL" and describes its device
-                    // as the chip ("Apple M4"), so "metal" is added for it by hand.
-                    const std::string reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(device));
-                    std::string haystack = std::string(ggml_backend_dev_name(device)) + " " +
-                        ggml_backend_dev_description(device) + " " + reg_name +
-                        (reg_name == "MTL" ? " metal" : "");
-                    for (char & c : haystack) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                    if (haystack.find(needle) == std::string::npos) continue;
-                    std::size_t free = 0, total = 0;
-                    ggml_backend_dev_memory(device, &free, &total);
-                    const bool discrete = ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_GPU;
-                    const bool selected_discrete =
-                        selected && ggml_backend_dev_type(selected) == GGML_BACKEND_DEVICE_TYPE_GPU;
-                    if (!selected || (discrete && !selected_discrete) ||
-                        (discrete == selected_discrete && total > best_memory)) {
-                        selected = device;
-                        best_memory = total;
-                    }
-                }
-            }
-            if (!selected) {
-                throw gguf_error("requested accelerator was not found: " + std::string(selector));
-            }
-        }
-        if (!selected) {
+    ggml_backend_dev_t selected = nullptr;
+    const char * selector = std::getenv("YUE2_GPU");
+    if ((!selector || !*selector) && request_accelerator) selector = request.c_str();
+    if (selector && *selector && explicit_selector) *explicit_selector = selector;
+    if (selector && *selector) {
+        char * end = nullptr;
+        const long index = std::strtol(selector, &end, 10);
+        if (end && *end == '\0' && index >= 0 && static_cast<std::size_t>(index) < devices.size()) {
+            selected = devices[static_cast<std::size_t>(index)];
+        } else {
+            std::string needle = selector;
+            for (char & c : needle) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            // A backend name matches every device that backend drives. Vulkan
+            // on a hybrid laptop enumerates the integrated GPU first, so taking
+            // the first match put "vulkan" on the iGPU beside an idle RTX card.
+            // Among the matches, prefer a discrete GPU, then the larger one --
+            // the same rule the automatic choice below applies.
             std::size_t best_memory = 0;
             for (auto * device : devices) {
-                if (ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_GPU) continue;
+                // The backend's own name too, so "cuda" finds CUDA0 and "vulkan"
+                // finds Vulkan0. Metal registers as "MTL" and describes its device
+                // as the chip ("Apple M4"), so "metal" is added for it by hand.
+                const std::string reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(device));
+                std::string haystack = std::string(ggml_backend_dev_name(device)) + " " +
+                    ggml_backend_dev_description(device) + " " + reg_name +
+                    (reg_name == "MTL" ? " metal" : "");
+                for (char & c : haystack) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (haystack.find(needle) == std::string::npos) continue;
                 std::size_t free = 0, total = 0;
                 ggml_backend_dev_memory(device, &free, &total);
-                if (!selected || total > best_memory) {
+                const bool discrete = ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_GPU;
+                const bool selected_discrete =
+                    selected && ggml_backend_dev_type(selected) == GGML_BACKEND_DEVICE_TYPE_GPU;
+                if (!selected || (discrete && !selected_discrete) ||
+                    (discrete == selected_discrete && total > best_memory)) {
                     selected = device;
                     best_memory = total;
                 }
             }
-            if (!selected && !devices.empty()) selected = devices.front();
         }
-        if (selected) backend = ggml_backend_dev_init(selected, nullptr);
-        if (explicit_accelerator && !backend) {
-            throw gguf_error("could not initialize requested accelerator: " + std::string(selector));
+        if (!selected) {
+            throw gguf_error("requested accelerator was not found: " + std::string(selector));
         }
+    }
+    if (!selected) {
+        std::size_t best_memory = 0;
+        for (auto * device : devices) {
+            if (ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_GPU) continue;
+            std::size_t free = 0, total = 0;
+            ggml_backend_dev_memory(device, &free, &total);
+            if (!selected || total > best_memory) {
+                selected = device;
+                best_memory = total;
+            }
+        }
+        if (!selected && !devices.empty()) selected = devices.front();
+    }
+    return selected;
+}
+
+inline ggml_backend_t make_backend(
+    const char * requested_device = nullptr,
+    int cpu_threads = 0,
+    bool announce = true) {
+    std::string selector;
+    ggml_backend_t backend = nullptr;
+    if (auto * selected = select_accelerator(requested_device, &selector)) {
+        backend = ggml_backend_dev_init(selected, nullptr);
+    }
+    if (!selector.empty() && !backend) {
+        throw gguf_error("could not initialize requested accelerator: " + selector);
     }
 
     if (!backend) backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);

@@ -1,5 +1,6 @@
 #include "yue2/generation_pipeline.h"
 
+#include "yue2/runtime_info.h"
 #include "yue2/tokenizer.h"
 
 #include <algorithm>
@@ -591,8 +592,11 @@ public:
         }
         // The generator's weights and graph buffers are ~3 GB on the Q4 tier,
         // and the decode needs its own window buffer on top: together they are
-        // what ran an 8 GB card out of memory at the end of a long song.
-        if (!run_options.keep_models) autoregressive.reset();
+        // what ran an 8 GB card out of memory at the end of a long song. A
+        // resident pipeline keeps them only when the decode fits beside them.
+        if (!run_options.keep_models || !decode_fits(result.latents.size() / 64)) {
+            autoregressive.reset();
+        }
         VaeDecodeControl decode_control;
         decode_control.should_cancel = control.should_cancel;
         if (control.on_progress) {
@@ -604,6 +608,26 @@ public:
         result.audio = vae->decode(result.latents, decode_control);
         if (control.on_progress) control.on_progress(GenerationStage::complete, 1, 1);
         return result;
+    }
+
+    // Vulkan grants more memory than the card has and pages it through system
+    // RAM, which can stall a submission past the OS GPU timeout and lose the
+    // device, so this has to be decided before allocating.
+    bool decode_fits(std::size_t frames) const {
+        const auto device = inference_device(vae_options.device);
+        if (!device) return true;
+        const auto window = vae_options.tiled
+            ? std::min<std::uint64_t>(frames, static_cast<std::uint64_t>(
+                  vae_options.decode_core_frames + 2 * vae_options.decode_halo_frames))
+            : static_cast<std::uint64_t>(frames);
+        // 3.52 MiB of buffer per window frame, plus the VAE's weights and a margin.
+        const auto needed = window * (3600ULL << 10) + (512ULL << 20);
+        if (device->memory_free_bytes >= needed) return true;
+        std::fprintf(stderr,
+            "[yue2] releasing the generator before the decode: it needs %llu MiB, %llu MiB free\n",
+            static_cast<unsigned long long>(needed >> 20),
+            static_cast<unsigned long long>(device->memory_free_bytes >> 20));
+        return false;
     }
 
     GenerationPipelineOptions options;
