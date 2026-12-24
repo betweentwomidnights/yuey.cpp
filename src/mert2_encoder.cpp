@@ -31,6 +31,7 @@ constexpr std::int64_t semantic_heads = 8;
 constexpr std::int64_t semantic_head_width = 64;
 constexpr std::int64_t semantic_window = 512;
 constexpr std::int64_t semantic_vocab = 32768;
+constexpr int causal_layers = 14;
 
 ggml_tensor * named(detail::GgufModel & model, const std::string & name) {
     return model.get("mert2." + name);
@@ -481,7 +482,8 @@ ggml_tensor * self_attention(
     ggml_tensor * cosine,
     ggml_tensor * sine,
     int layer,
-    bool flash) {
+    bool flash,
+    ggml_tensor * mask) {
     constexpr int width = 1024;
     constexpr int heads = 16;
     constexpr int head_width = width / heads;
@@ -508,10 +510,12 @@ ggml_tensor * self_attention(
     if (flash) {
         key = ggml_cast(context, key, GGML_TYPE_F16);
         projected_value = ggml_cast(context, projected_value, GGML_TYPE_F16);
-        attended = ggml_flash_attn_ext(context, query, key, projected_value, nullptr, scale, 0.0F, 0.0F);
+        attended = ggml_flash_attn_ext(
+            context, query, key, projected_value,
+            mask ? ggml_cast(context, mask, GGML_TYPE_F16) : nullptr, scale, 0.0F, 0.0F);
         ggml_flash_attn_ext_set_prec(attended, GGML_PREC_F32);
     } else {
-        attended = attention_f32(context, query, key, projected_value, nullptr, scale);
+        attended = attention_f32(context, query, key, projected_value, mask, scale);
     }
     attended = ggml_reshape_2d(context, attended, width, value->ne[1]);
     return linear(
@@ -583,7 +587,8 @@ ggml_tensor * conformer_layer(
     ggml_tensor * sine,
     int layer,
     bool flash,
-    int stop_stage = 5) {
+    int stop_stage = 5,
+    ggml_tensor * mask = nullptr) {
     const std::string prefix = "layers." + std::to_string(layer) + ".";
     auto normalized = [&](const char * module, ggml_tensor * input) {
         return layer_norm(
@@ -609,7 +614,7 @@ ggml_tensor * conformer_layer(
         return ggml_reshape_2d(context, query, 1024, value->ne[1]);
     }
     if (stop_stage == 1) return value;
-    branch = self_attention(context, model, normalized("attn_layer_norm", value), cosine, sine, layer, flash);
+    branch = self_attention(context, model, normalized("attn_layer_norm", value), cosine, sine, layer, flash, mask);
     value = ggml_add(context, value, branch);
     if (stop_stage == 2) return value;
     value = ggml_add(context, value, convolution_module(context, model, value, layer));
@@ -648,6 +653,16 @@ public:
                 model.u32("yue2.semantic_tokenizer.window_frames") != semantic_window ||
                 model.u32("yue2.semantic_tokenizer.vocab_size") != semantic_vocab) {
                 throw std::runtime_error("[yue2:mert2] unsupported semantic tokenizer metadata");
+            }
+        } else if (component == "causal-semantic-tokenizer" &&
+                   model.string("yue2.semantic_tokenizer.architecture") == "mert2-causal-cvq-v1") {
+            causal_semantic = true;
+            if (model.u32("yue2.semantic_tokenizer.sample_rate") != 24000 ||
+                model.u32("yue2.semantic_tokenizer.frame_rate") != 25 ||
+                model.u32("yue2.semantic_tokenizer.mert_layer") != causal_layers - 1 ||
+                model.u32("yue2.semantic_tokenizer.frame_offset") != 1 ||
+                model.u32("yue2.semantic_tokenizer.vocab_size") != semantic_vocab) {
+                throw std::runtime_error("[yue2:mert2] unsupported causal tokenizer metadata");
             }
         } else {
             throw std::runtime_error("[yue2:mert2] unsupported MERT2 GGUF component");
@@ -743,6 +758,7 @@ public:
 
         ggml_tensor * rope_cosine = nullptr;
         ggml_tensor * rope_sine = nullptr;
+        ggml_tensor * causal_mask = nullptr;
         ggml_tensor * mixed = nullptr;
         std::vector<float> rope_cosine_values;
         std::vector<float> rope_sine_values;
@@ -769,6 +785,12 @@ public:
             auto * device = ggml_backend_get_device(model.backend());
             const bool flash = hidden->ne[1] > 512 ||
                 (device && ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_CPU);
+            if (causal_semantic) {
+                causal_mask = ggml_new_tensor_2d(
+                    context.get(), GGML_TYPE_F32, hidden->ne[1], hidden->ne[1]);
+                ggml_set_input(causal_mask);
+                ggml_set_name(causal_mask, "mert2.causal_mask");
+            }
             if (build_sheetsage_memory) {
                 if (conformer_layers != 24) throw std::logic_error("SheetSage2 memory requires all 24 layers");
                 mixed = ggml_scale(context.get(), hidden, mixture_weights[0]);
@@ -776,7 +798,7 @@ public:
             for (int layer = 0; layer < conformer_layers; ++layer) {
                 hidden = conformer_layer(
                     context.get(), model, hidden, rope_cosine, rope_sine, layer, flash,
-                    layer == 0 ? layer0_stop_stage : 5);
+                    layer == 0 ? layer0_stop_stage : 5, causal_mask);
                 if (mixed) {
                     mixed = ggml_add(context.get(), mixed,
                         ggml_scale(context.get(), hidden, mixture_weights[static_cast<std::size_t>(layer + 1)]));
@@ -806,6 +828,17 @@ public:
                 rope_cosine, rope_cosine_values.data(), 0, rope_cosine_values.size() * sizeof(float));
             ggml_backend_tensor_set(
                 rope_sine, rope_sine_values.data(), 0, rope_sine_values.size() * sizeof(float));
+        }
+        if (causal_mask && layer0_stop_stage >= 2) {
+            const auto frames = static_cast<std::size_t>(causal_mask->ne[0]);
+            std::vector<float> mask(frames * frames, 0.0F);
+            for (std::size_t frame = 0; frame < frames; ++frame) {
+                std::fill(
+                    mask.begin() + static_cast<std::ptrdiff_t>(frame * frames + frame + 1),
+                    mask.begin() + static_cast<std::ptrdiff_t>((frame + 1) * frames),
+                    -std::numeric_limits<float>::infinity());
+            }
+            ggml_backend_tensor_set(causal_mask, mask.data(), 0, mask.size() * sizeof(float));
         }
         const auto status = ggml_backend_sched_graph_compute(scheduler, graph);
         if (status != GGML_STATUS_SUCCESS) {
@@ -897,8 +930,94 @@ public:
         return result;
     }
 
+    // Every frame is read on its own here: the context is in the encoder, whose
+    // attention only looks back.
+    std::vector<std::int32_t> causal_codes(const float * values, std::int64_t frames) {
+        const std::size_t context_bytes = ggml_tensor_overhead() * graph_size +
+            ggml_graph_overhead_custom(graph_size, false);
+        std::vector<std::uint8_t> context_storage(context_bytes);
+        const ggml_init_params params = {context_bytes, context_storage.data(), true};
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> context(ggml_init(params), ggml_free);
+        if (!context) throw std::runtime_error("[yue2:semantic] could not allocate tokenizer graph context");
+        auto * ctx = context.get();
+        auto * graph = ggml_new_graph_custom(ctx, graph_size, false);
+        auto * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, semantic_input, frames);
+        ggml_set_input(input);
+        // Accelerators may run these F16 weights in 16-bit arithmetic. The
+        // projected query reaches 200,000 on ordinary music, three times what
+        // that holds, and the wrong code then wins. Only the query's direction
+        // matters, so everything from the adapter's product on is scaled down.
+        constexpr float query_scale = 1.0F / 1024.0F;
+        auto multiply = [&](const char * name, ggml_tensor * value) {
+            auto * product = ggml_mul_mat(ctx, semantic_named(model, name), value);
+            ggml_mul_mat_set_prec(product, GGML_PREC_F32);
+            return product;
+        };
+        auto * normalized = layer_norm(
+            ctx, input,
+            semantic_named(model, "adapter.norm.weight"),
+            semantic_named(model, "adapter.norm.bias"),
+            conformer_norm_epsilon);
+        auto * gate = ggml_silu(ctx, multiply("adapter.gate.weight", normalized));
+        auto * up = multiply("adapter.up.weight", normalized);
+        auto * hidden = ggml_add(
+            ctx, ggml_scale(ctx, input, query_scale),
+            multiply("adapter.down.weight", ggml_scale(ctx, ggml_mul(ctx, gate, up), query_scale)));
+        hidden = ggml_add(
+            ctx, multiply("proj.weight", hidden),
+            ggml_scale(ctx, semantic_named(model, "proj.bias"), query_scale));
+        // The converter stores the codebook at unit length, so the largest dot
+        // product is the nearest code.
+        auto * tokens = ggml_argmax(ctx, multiply("codebook", hidden));
+        ggml_build_forward_expand(graph, tokens);
+        ggml_backend_sched_reset(scheduler);
+        if (!ggml_backend_sched_alloc_graph(scheduler, graph)) {
+            throw std::runtime_error("[yue2:semantic] could not allocate tokenizer graph");
+        }
+        ggml_backend_tensor_set(input, values, 0, ggml_nbytes(input));
+        const auto status = ggml_backend_sched_graph_compute(scheduler, graph);
+        if (status != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error(std::string("[yue2:semantic] tokenizer graph failed: ") +
+                ggml_status_to_string(status));
+        }
+        std::vector<std::int32_t> result(static_cast<std::size_t>(frames));
+        ggml_backend_tensor_get(tokens, result.data(), 0, result.size() * sizeof(std::int32_t));
+        return result;
+    }
+
+    std::vector<std::int32_t> causal_tokens_24k(
+        std::vector<float> samples, double * level_gain_db) {
+        constexpr std::size_t hop = 960;
+        samples.resize(samples.size() / hop * hop);
+        if (samples.size() < 24000) {
+            throw std::invalid_argument("semantic tokenization requires at least one second of audio");
+        }
+        const double gain = fit_semantic_level(
+            samples, model.f32("yue2.semantic_tokenizer.level_low_db"),
+            model.f32("yue2.semantic_tokenizer.level_high_db"));
+        if (level_gain_db) *level_gain_db = gain;
+        const auto encoded = run(log_mel_spectrogram(samples), causal_layers);
+        if (encoded.channels != semantic_input ||
+            encoded.frames != static_cast<std::int64_t>(samples.size() / hop)) {
+            throw std::runtime_error("[yue2:semantic] causal encoder has an unexpected shape");
+        }
+        std::vector<std::int32_t> codes;
+        for (std::int64_t frame = 0; frame < encoded.frames; frame += semantic_window) {
+            const auto part = causal_codes(
+                encoded.values.data() + frame * semantic_input,
+                std::min(semantic_window, encoded.frames - frame));
+            codes.insert(codes.end(), part.begin(), part.end());
+        }
+        // Frame t is read as the code for t + 1, so the codes sit one later.
+        codes.insert(codes.begin(), codes.front());
+        codes.pop_back();
+        return codes;
+    }
+
     std::vector<std::int32_t> semantic_tokens_24k(
-        const std::vector<float> & mono_samples) {
+        const std::vector<float> & mono_samples, double * level_gain_db) {
+        if (level_gain_db) *level_gain_db = 0.0;
+        if (causal_semantic) return causal_tokens_24k(mono_samples, level_gain_db);
         if (!semantic) {
             throw std::logic_error("semantic tokenization requires a semantic-tokenizer GGUF");
         }
@@ -1279,6 +1398,7 @@ public:
     std::array<float, 25> mixture_weights{};
     bool sheetsage = false;
     bool semantic = false;
+    bool causal_semantic = false;
 };
 
 Encoder::Encoder(const std::string & model_path, const EncoderOptions & options)
@@ -1301,8 +1421,8 @@ HiddenFeatures Encoder::sheetsage_memory(const LogMelFeatures & features) {
 }
 
 std::vector<std::int32_t> Encoder::semantic_tokens_24k(
-    const std::vector<float> & mono_samples) {
-    return impl_->semantic_tokens_24k(mono_samples);
+    const std::vector<float> & mono_samples, double * level_gain_db) {
+    return impl_->semantic_tokens_24k(mono_samples, level_gain_db);
 }
 
 HiddenFeatures Encoder::layer0_stage(const LogMelFeatures & features, int stage) {

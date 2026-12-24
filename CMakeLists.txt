@@ -80,6 +80,7 @@ add_library(yue2 STATIC
     src/ar_training.cpp
     src/mert2_encoder.cpp
     src/mert2_frontend.cpp
+    src/semantic_level.cpp
     src/quantize.cpp
     src/runtime_info.cpp
     src/score_midi.cpp
@@ -131,6 +132,7 @@ if(YUE2_BUILD_TOOLS OR YUE2_BUILD_TESTS)
         tools/training/process.cpp
         tools/training/publication.cpp
         tools/training/sha256.cpp
+        tools/training/tokenizer_import.cpp
         tools/training/workflow.cpp
     )
     target_include_directories(yue2-training-support PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -156,6 +158,10 @@ if(YUE2_BUILD_TOOLS)
     # Imports LoRAs trained elsewhere (PEFT safetensors) as one listed style.
     add_executable(yue2-lora-convert tools/yue2-lora-convert.cpp)
     target_link_libraries(yue2-lora-convert PRIVATE yue2-training-support)
+
+    # Converts a downloaded WannabeTokenizer V3 checkpoint for /continue.
+    add_executable(yue2-tokenizer-convert tools/yue2-tokenizer-convert.cpp)
+    target_link_libraries(yue2-tokenizer-convert PRIVATE yue2-training-support)
 
     add_executable(yue2-training-probe tools/yue2-training-probe.cpp)
     target_include_directories(yue2-training-probe PRIVATE src)
@@ -275,6 +281,11 @@ if(YUE2_BUILD_TESTS)
     yue2_enable_test_assertions(yue2-mert2-frontend-test)
     add_test(NAME yue2-mert2-frontend-test COMMAND yue2-mert2-frontend-test)
 
+    add_executable(yue2-semantic-level-test tests/semantic_level_test.cpp)
+    target_link_libraries(yue2-semantic-level-test PRIVATE yue2)
+    yue2_enable_test_assertions(yue2-semantic-level-test)
+    add_test(NAME yue2-semantic-level-test COMMAND yue2-semantic-level-test)
+
     # This is a deliberately manual integration test because it loads the
     # 1.35 GB converted model and an official PyTorch fixture:
     # yue2-mert2-subsampler-test MODEL.gguf EXPECTED.f32
@@ -353,6 +364,11 @@ if(YUE2_BUILD_TESTS)
     target_link_libraries(yue2-lora-import-test PRIVATE yue2-training-support)
     yue2_enable_test_assertions(yue2-lora-import-test)
     add_test(NAME yue2-lora-import-test COMMAND yue2-lora-import-test)
+
+    add_executable(yue2-tokenizer-import-test tests/tokenizer_import_test.cpp)
+    target_link_libraries(yue2-tokenizer-import-test PRIVATE yue2-training-support)
+    yue2_enable_test_assertions(yue2-tokenizer-import-test)
+    add_test(NAME yue2-tokenizer-import-test COMMAND yue2-tokenizer-import-test)
 
     add_executable(yue2-training-workflow-test tests/training_workflow_test.cpp)
     target_link_libraries(yue2-training-workflow-test PRIVATE yue2-training-support)

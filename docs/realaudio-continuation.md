@@ -57,6 +57,47 @@ The resulting GGUF contains MERT layer-20 plus the eight-layer, 25 Hz,
 32,768-class tokenizer head. It is loaded only during `/continue` and released
 before the 3B generation model is loaded.
 
+## The WannabeTokenizer
+
+[WannabeTokenizer V3](https://huggingface.co/ManyOtherFunctions/Yue2-WannabeTokenizer)
+by ManyOtherFunctions is an optional second tokenizer. It was made for the stock
+NAR, so it needs no adapter. Its checkpoint includes its own encoder. Download
+`WannabeTokenizerV3.safetensors` from that page, then convert it:
+
+```bash
+yue2-tokenizer-convert --checkpoint WannabeTokenizerV3.safetensors --output-dir models
+```
+
+That takes about ten seconds and needs no Python, so an app can do it for its
+user. `tools/convert_wannabe_tokenizer_gguf.py` does the same and can also keep
+the weights in F32.
+
+Choose it with `"semantic_tokenizer": "wannabe-v3"` in a `/continue` request, or
+for the whole server with `--semantic-tokenizer wannabe-v3`.
+
+**License.** Its page states no license of its own, only that the upstream
+model licenses apply (YuE2 is CC BY-NC 4.0). yue2.cpp does not publish the GGUF.
+Ask its author before distributing or hosting it.
+
+What it does differently:
+
+- It recovers more of YuE2's own codes: 21.9% exact on four generated songs,
+  against 17.0%. Many codes sound alike, so neither figure reads as an error
+  rate.
+- On four instrumental clips the rebuilt opening followed the source more
+  closely (two seeds each: harmony match 0.94 against 0.86, rhythm match 0.91
+  against 0.73, tone error 1.5 dB against 2.8). The tone and harmony of the new
+  music after it did not measure better or worse. Its level stayed closer to the
+  source's, mostly because of one clip where the other tokenizer's continuation
+  collapsed by 15 to 24 dB.
+- It reads loudness into the codes, and YuE2 renders what they say. Audio
+  outside -19 to -13 dBFS is moved to the nearest edge before it is read, and
+  the server takes that gain back off the render. `meta.tokenizer_gain_db`
+  reports it.
+
+The converter refuses the ACE Music Flash fine-tune of this tokenizer. It speaks
+Flash's codes, one frame off from YuE2's.
+
 ## Start the service
 
 ```bash
@@ -65,16 +106,16 @@ yue2-server --models-dir models --encoding Q4_K_M \
   --continuation-lora yue2-realaudio-nar-v9
 ```
 
-`/continue` requires the continuation adapter. This is deliberate: semantic
-tokens produced by the real-audio head should not be rendered through unrelated
-stock NAR weights. The server transcribes the input for an ABC planning prefix,
+With this tokenizer, `/continue` requires the continuation adapter. This is
+deliberate: semantic tokens produced by the real-audio head should not be
+rendered through unrelated stock NAR weights. The server transcribes the input for an ABC planning prefix,
 extracts its audio-semantic prefix, extends both, and returns one reconstructed
 source-plus-continuation WAV.
 
 With `splice_source: true` the opening of that WAV is the caller's recording
-instead of a reconstruction. The flow is held to the source's VAE latents while it renders the new music, and
-the source is then spliced back over the opening. [The source
-splice](server.md#the-source-splice) has the request fields.
+instead of a reconstruction. The flow is held to the source's VAE latents while
+it renders the new music, and the source is then spliced back over the opening.
+[The source splice](server.md#the-source-splice) has the request fields.
 
 A native host can do the same: put `VaeEncoder` latents in
 `FlowOptions::known_latents`, up to `continuation_handoff_seconds`, and pass

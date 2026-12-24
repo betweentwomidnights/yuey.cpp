@@ -20,9 +20,22 @@ recording's, in 11 of 13 pairs with the same seed. it adds about half a second
 to a job. the model still chooses the arrangement, so the next section can
 come in quieter or louder than the source.
 
-the bundled UI has a **keep my recording** checkbox for it. `mask_overlap`, `splice_xfade` and `splice_gain_match` work as
-in sa3.cpp, `anchor_source` turns off the latents alone, and `meta.splice`
-reports what was done. see [docs/server.md](docs/server.md#the-source-splice).
+the bundled UI has a **keep my recording** checkbox for it. `mask_overlap`,
+`splice_xfade` and `splice_gain_match` work as in sa3.cpp, `anchor_source` turns
+off the latents alone, and `meta.splice` reports what was done. see
+[docs/server.md](docs/server.md#the-source-splice).
+
+**a second tokenizer for audio continuations, if you want it.**
+[WannabeTokenizer V3](https://huggingface.co/ManyOtherFunctions/Yue2-WannabeTokenizer)
+by ManyOtherFunctions now runs natively. on four instrumental clips yuey's
+version of the opening followed the recording more closely with it. the new music
+measured about the same, except on one clip whose continuation used to drop by
+15 to 24 dB and no longer does. it needs no continuation adapter. download the
+checkpoint from its author, convert it with the new `yue2-tokenizer-convert`,
+then send `semantic_tokenizer: "wannabe-v3"` or start the server with
+`--semantic-tokenizer wannabe-v3`. nothing changes without it. it isn't in the
+model downloads, because its page states no license of its own. see
+[docs/realaudio-continuation.md](docs/realaudio-continuation.md#the-wannabetokenizer).
 
 **`keep_models: true` no longer runs an 8 GB card out of memory.** on Vulkan, a
 few `/continue` jobs in a row could end in `ErrorDeviceLost` while
