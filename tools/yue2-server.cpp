@@ -133,6 +133,8 @@ struct Configuration {
     fs::path transcription_model;
     fs::path semantic_tokenizer_model;
     std::string semantic_tokenizer = "mothersuperior-v9";
+    // /continue's splice_source for requests that leave it out.
+    bool splice_source = false;
     std::string device;
     int threads = 0;
     bool keep_models = false;
@@ -216,6 +218,8 @@ void usage(const char * executable) {
         << "                               Real-audio continuation tokenizer GGUF\n"
         << "  --semantic-tokenizer NAME    /continue default: mothersuperior-v9 or wannabe-v3\n"
         << "                               (YUE2_SEMANTIC_TOKENIZER)\n"
+        << "  --splice-source              /continue puts the recording back over the opening unless a\n"
+        << "                               request says otherwise (YUE2_SPLICE_SOURCE=1)\n"
         << "  --adapters-dir DIR           LoRA discovery, default models dir (YUE2_ADAPTERS_DIR)\n"
         << "  --lora PATH[=SCALE]          Default adapter for requests without \"loras\"; repeatable\n"
         << "  --instrumental-lora REF[=SCALE]\n"
@@ -292,6 +296,9 @@ Configuration parse_configuration(int argc, char ** argv) {
         check_semantic_tokenizer(value);
         result.semantic_tokenizer = value;
     }
+    const auto splice_source = upper(environment("YUE2_SPLICE_SOURCE"));
+    result.splice_source = has(argc, argv, "--splice-source") ||
+        splice_source == "1" || splice_source == "TRUE";
     result.device = option(argc, argv, "--device");
     if (const auto value = option(argc, argv, "--threads"); !value.empty()) result.threads = std::stoi(value);
     if (result.threads < 0) throw std::invalid_argument("--threads cannot be negative");
@@ -960,6 +967,7 @@ private:
             "{\"success\":true,\"service\":\"yue2\",\"api_version\":1,\"version\":" +
             json::quote(yue2::version()) +
             ",\"continuation_tokenizer\":" + json::quote(configuration_.semantic_tokenizer) +
+            ",\"continuation_splice_source\":" + json_bool(configuration_.splice_source) +
             ",\"capabilities\":{\"plan\":true,\"generate\":true,\"transcribe\":true,\"cover\":true,\"continue\":true,"
             "\"planning_controls\":true,\"render_loras\":true,\"instrumental\":true,"
             "\"instrumental_adapter\":" + json_bool(!configuration_.instrumental_loras.empty()) + ","
@@ -1073,7 +1081,9 @@ private:
                 throw std::invalid_argument(std::string("audio_data is not a readable WAV or FLAC: ") + error.what());
             }
             if (job->input.samples.empty()) throw std::invalid_argument("audio_data contains no samples");
-            if (kind == JobKind::continue_audio) parse_splice(root, *job, upload);
+            if (kind == JobKind::continue_audio) {
+                parse_splice(root, *job, upload, configuration_.splice_source);
+            }
             job->transcription.melody_only = melody_only(first_string(root, {"transcription_mode", "mode"}));
             // A clip sent here nearly always starts on bar one, but SheetSage2's
             // tracker often finds its first downbeat late, and the lead-in became
@@ -1106,11 +1116,12 @@ private:
         return yue2::server::json_response(std::move(body));
     }
 
-    // Named as in sa3.cpp, so a client's controls carry over. Off unless asked
-    // for: without it /continue returns the model's whole render.
-    static void parse_splice(
-        const json::Value & root, Job & job, const std::vector<std::uint8_t> & upload) {
-        job.splice_source = json::boolean(root, "splice_source", false);
+    // Named as in sa3.cpp, so a client's controls carry over. Off unless the
+    // request or the server's default asks for it: without it /continue returns
+    // the model's whole render.
+    static void parse_splice(const json::Value & root, Job & job,
+        const std::vector<std::uint8_t> & upload, bool splice_by_default) {
+        job.splice_source = json::boolean(root, "splice_source", splice_by_default);
         job.anchor_source = json::boolean(root, "anchor_source", job.splice_source);
         auto & options = job.splice_options;
         // An anchored render is already at the source's level, so the source

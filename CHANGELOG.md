@@ -1,5 +1,13 @@
 # changelog
 
+## v0.3.11
+
+**the server can keep recordings by default.** `--splice-source`, or
+`YUE2_SPLICE_SOURCE=1`, turns `splice_source` on for `/continue` requests that
+don't mention it, so gary4local can offer it as a setting for every client. a
+request can still turn it off with `splice_source: false`. `/props` reports the
+default as `continuation_splice_source`. it's off unless you set it.
+
 ## v0.3.10
 
 **an audio continuation can keep your recording.** `/continue` returns the
