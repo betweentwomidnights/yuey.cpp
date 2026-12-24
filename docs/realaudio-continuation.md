@@ -61,12 +61,16 @@ before the 3B generation model is loaded.
 
 [WannabeTokenizer V3](https://huggingface.co/ManyOtherFunctions/Yue2-WannabeTokenizer)
 by ManyOtherFunctions is an optional second tokenizer. It was made for the stock
-NAR, so it needs no adapter. Its checkpoint includes its own encoder:
+NAR, so it needs no adapter. Its checkpoint includes its own encoder. Download
+`WannabeTokenizerV3.safetensors` from that page, then convert it:
 
 ```bash
-python tools/convert_wannabe_tokenizer_gguf.py \
-  --checkpoint WannabeTokenizerV3.safetensors --out models
+yue2-tokenizer-convert --checkpoint WannabeTokenizerV3.safetensors --output-dir models
 ```
+
+That takes about ten seconds and needs no Python, so an app can do it for its
+user. `tools/convert_wannabe_tokenizer_gguf.py` does the same and can also keep
+the weights in F32.
 
 Choose it with `"semantic_tokenizer": "wannabe-v3"` in a `/continue` request, or
 for the whole server with `--semantic-tokenizer wannabe-v3`.

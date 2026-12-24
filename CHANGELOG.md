@@ -30,8 +30,9 @@ off the latents alone, and `meta.splice` reports what was done. see
 by ManyOtherFunctions now runs natively. on four instrumental clips yuey's
 version of the opening followed the recording more closely with it. the new music
 measured about the same, except on one clip whose continuation used to drop by
-15 to 24 dB and no longer does. it needs no continuation adapter. convert it with
-`tools/convert_wannabe_tokenizer_gguf.py`, then send
+15 to 24 dB and no longer does. it needs no continuation adapter. download the
+checkpoint from its author, convert it with the new `yue2-tokenizer-convert`,
+then send
 `semantic_tokenizer: "wannabe-v3"` or start the server with
 `--semantic-tokenizer wannabe-v3`. nothing changes without it. it isn't in the
 model downloads, because its page states no license of its own. see
