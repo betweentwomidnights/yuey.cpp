@@ -218,16 +218,10 @@ public:
             }
         }
 
-        ggml_backend_t backends[] = {model.backend(), nullptr};
-        std::size_t backend_count = 1;
         auto * primary_device = ggml_backend_get_device(model.backend());
         if (primary_device && ggml_backend_dev_type(primary_device) != GGML_BACKEND_DEVICE_TYPE_CPU) {
             cpu_backend = detail::make_backend("cpu", options.threads, false);
-            backends[backend_count++] = cpu_backend;
         }
-        scheduler = ggml_backend_sched_new(
-            backends, nullptr, backend_count, graph_size, false, true);
-        if (!scheduler) throw std::runtime_error("[yue2:vae] could not create GGML scheduler");
     }
 
     ~Impl() {
@@ -252,6 +246,18 @@ public:
             }
         }
         std::lock_guard<std::mutex> lock(inference_mutex);
+        // A window's buffer is several times the VAE's weights (1.8 GB at the
+        // server's 512 frames). A resident decoder must not hold it while idle:
+        // the next job loads its transcriber into that memory.
+        struct BufferRelease {
+            Impl & owner;
+            ~BufferRelease() {
+                ggml_backend_sched_free(owner.scheduler);
+                owner.scheduler = nullptr;
+            }
+        };
+        create_scheduler();
+        const BufferRelease release{*this};
 
         if (control.should_cancel && control.should_cancel()) {
             throw std::runtime_error("YuE2 generation cancelled");
@@ -300,6 +306,13 @@ public:
     }
 
 private:
+    void create_scheduler() {
+        ggml_backend_t backends[] = {model.backend(), cpu_backend};
+        scheduler = ggml_backend_sched_new(
+            backends, nullptr, cpu_backend ? 2 : 1, graph_size, false, true);
+        if (!scheduler) throw std::runtime_error("[yue2:vae] could not create GGML scheduler");
+    }
+
     DecodedAudio decode_window(const float * values, std::int64_t frames) {
         const std::size_t value_count = static_cast<std::size_t>(frames * latent_channels);
 

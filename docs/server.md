@@ -126,6 +126,14 @@ loads, so the decode does not share the card with it either. Send
 `"keep_models": true`, or start with `--keep-models`, to stay resident, and
 `POST /unload` to release.
 
+`keep_models` is a preference, not a guarantee. Before a job loads a model
+beside a resident one, the server compares the device's free memory with what
+the next stage needs, and releases the resident model if they don't fit. The
+generator's weights go the same way when the VAE decode won't fit beside them.
+The log says so, and the model reloads when a job next needs it. Without this,
+Vulkan accepts more than the card holds and pages it through system RAM, which
+can stall the GPU past the OS timeout and lose the device.
+
 The VAE decodes in windows of `--vae-tile-frames` latent frames (about 20 s of
 audio at the default 512) with a 16-frame halo, and its buffer grows with the
 window: about 3.2 GB at the upstream 1024, 1.7 GB at 512. On an 8 GB RTX 5070
