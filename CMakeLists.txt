@@ -80,6 +80,7 @@ add_library(yue2 STATIC
     src/ar_training.cpp
     src/mert2_encoder.cpp
     src/mert2_frontend.cpp
+    src/semantic_level.cpp
     src/quantize.cpp
     src/runtime_info.cpp
     src/score_midi.cpp
@@ -274,6 +275,11 @@ if(YUE2_BUILD_TESTS)
     target_link_libraries(yue2-mert2-frontend-test PRIVATE yue2)
     yue2_enable_test_assertions(yue2-mert2-frontend-test)
     add_test(NAME yue2-mert2-frontend-test COMMAND yue2-mert2-frontend-test)
+
+    add_executable(yue2-semantic-level-test tests/semantic_level_test.cpp)
+    target_link_libraries(yue2-semantic-level-test PRIVATE yue2)
+    yue2_enable_test_assertions(yue2-semantic-level-test)
+    add_test(NAME yue2-semantic-level-test COMMAND yue2-semantic-level-test)
 
     # This is a deliberately manual integration test because it loads the
     # 1.35 GB converted model and an official PyTorch fixture:

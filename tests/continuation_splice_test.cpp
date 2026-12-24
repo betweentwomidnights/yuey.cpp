@@ -40,7 +40,29 @@ template <class Call> bool rejected(Call call) {
 
 } // namespace
 
+// Taking a tokenizer's loudness fit back off a render.
+void test_restore_level() {
+    yue2::DecodedAudio render;
+    render.sample_rate = 48000;
+    render.channels = 2;
+    render.interleaved_samples = {0.5F, -0.25F, 0.1F, 0.0F};
+    const auto original = render.interleaved_samples;
+    assert(yue2::restore_continuation_level(render, 0.0) == 1.0F);
+    assert(render.interleaved_samples == original);
+    // A quiet source was raised, so its render comes back down in full.
+    assert(std::abs(yue2::restore_continuation_level(render, 20.0) - 0.1F) < 1.0e-6F);
+    assert(std::abs(render.interleaved_samples[0] - 0.05F) < 1.0e-6F);
+    // A loud one was lowered; raising its render stops short of full scale.
+    render.interleaved_samples = original;
+    assert(std::abs(yue2::restore_continuation_level(render, -20.0) - 1.96F) < 1.0e-5F);
+    assert(std::abs(render.interleaved_samples[0] - 0.98F) < 1.0e-5F);
+    // One already over it is not raised, and not lowered either.
+    render.interleaved_samples = {1.2F, 0.0F};
+    assert(yue2::restore_continuation_level(render, -6.0) == 1.0F);
+}
+
 int main() {
+    test_restore_level();
     using yue2::splice_continuation_source;
     yue2::ContinuationSpliceOptions options;
     options.gain_match = false;

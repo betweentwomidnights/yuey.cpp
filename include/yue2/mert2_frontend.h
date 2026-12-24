@@ -29,5 +29,11 @@ LogMelFeatures log_mel_spectrogram(
     const std::vector<float> & waveform,
     const FrontendConfig & config = {});
 
+// Moves mono 24 kHz audio to the nearest edge of [low_db, high_db] by one gain,
+// limiting peaks at 0.98 if that raises them above it. The level is the RMS in
+// dBFS of the 40 ms frames within 40 dB of the loudest one. Audio inside the
+// range, or within 0.5 dB of it, is left alone. Returns the gain in dB.
+double fit_semantic_level(std::vector<float> & mono_samples, double low_db, double high_db);
+
 } // namespace yue2::mert2
 

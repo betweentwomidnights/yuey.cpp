@@ -44,6 +44,12 @@ double continuation_handoff_seconds(double opening_seconds, double overlap_secon
 audio::PcmAudio conform_continuation_source(
     const audio::PcmAudio & source, std::int32_t sample_rate, std::int32_t channels);
 
+// A tokenizer that fits loudness first (mert2::Encoder::semantic_tokens_24k)
+// leaves the render louder than the source by the gain it used. This takes that
+// gain back off the whole render, in place, before any splice. Raising a render
+// stops at a peak of 0.98. Returns the factor applied.
+float restore_continuation_level(DecodedAudio & render, double level_gain_db);
+
 // Restores source over the opening of render, in place. opening_seconds is how
 // much of the render rebuilds the source, its semantic prefix; the restored
 // length is held to that, to the source and to the render. The source is first

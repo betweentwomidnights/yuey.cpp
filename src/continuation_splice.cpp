@@ -75,6 +75,21 @@ audio::PcmAudio conform_continuation_source(
     return output;
 }
 
+float restore_continuation_level(DecodedAudio & render, double level_gain_db) {
+    if (!std::isfinite(level_gain_db)) {
+        throw std::invalid_argument("tokenizer level gain must be finite");
+    }
+    if (level_gain_db == 0.0) return 1.0F;
+    auto gain = static_cast<float>(std::pow(10.0, -level_gain_db / 20.0));
+    if (gain > 1.0F) {
+        float peak = 0.0F;
+        for (const float sample : render.interleaved_samples) peak = std::max(peak, std::abs(sample));
+        if (peak * gain > kPeakTarget) gain = std::max(1.0F, kPeakTarget / peak);
+    }
+    for (float & sample : render.interleaved_samples) sample *= gain;
+    return gain;
+}
+
 ContinuationSpliceResult splice_continuation_source(
     DecodedAudio & render,
     const audio::PcmAudio & source,

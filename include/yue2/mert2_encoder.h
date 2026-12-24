@@ -43,10 +43,16 @@ public:
     // layers, then its 1024 -> 512 encoder projection.
     HiddenFeatures sheetsage_memory(const LogMelFeatures & features);
     // Convert mono 24 kHz PCM into YuE2 semantic codec IDs at 25 Hz using
-    // the dedicated real-audio tokenizer head. This requires a
-    // yue2-semantic-tokenizer GGUF rather than the SheetSage2 model.
+    // a dedicated real-audio tokenizer. This requires a yue2-semantic-tokenizer
+    // or yue2-wannabe-tokenizer GGUF rather than the SheetSage2 model.
+    //
+    // The WannabeTokenizer reads the input's loudness into the codes, so audio
+    // outside the range YuE2 writes is moved to that range first. The gain it
+    // used goes to level_gain_db; a render from the codes is that much louder
+    // than the input. It is 0 for the other tokenizer.
     std::vector<std::int32_t> semantic_tokens_24k(
-        const std::vector<float> & mono_samples);
+        const std::vector<float> & mono_samples,
+        double * level_gain_db = nullptr);
     // Validation hook: return layer zero after stage 1=FFN1, 2=attention,
     // 3=convolution, 4=FFN2 residual, 5=final LayerNorm, or 6=the
     // rotated query projection flattened to 1024 channels.

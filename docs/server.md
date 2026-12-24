@@ -49,6 +49,7 @@ yue2-server --models-dir models --encoding Q4_K_M
 # --host 127.0.0.1  --port 8007  --device cuda  --keep-models  --force-unload
 # --model/--vae/--tokenizer/--transcription-model PATH  explicit files
 # --semantic-tokenizer-model PATH
+# --semantic-tokenizer NAME  mothersuperior-v9 (default) or wannabe-v3
 # --adapters-dir DIR  --lora PATH[=SCALE]  --threads N  --max-body-mb N
 # --natural-max-seconds N  ceiling on planner-chosen length (default 180, 0 = off)
 # --planning-overrun N     plan at most N times what is kept (default 2, 0 = off)
@@ -108,6 +109,7 @@ directory and one level of subdirectories:
 | Tokenizer | `sidecars/yue2-qwen.tiktoken` or `qwen.tiktoken` beside the model | |
 | Transcription | `sheetsage2-mert2-*-{F16,F32}.gguf` | F16 |
 | Real-audio tokenizer | `yue2-semantic-tokenizer-*-{F16,F32}.gguf` | F16 |
+| Optional second one | `yue2-wannabe-tokenizer-*-{F16,F32}.gguf` | F16 |
 
 See [Instrumental and real-audio adapters](realaudio-continuation.md) for the
 conversion commands, version pairing, and weight-license note.
@@ -518,10 +520,20 @@ audio. `continuation_bars` is the number of *new* bars (1–256); zero or omissi
 lets the planner choose. The server converts it to a total target only after it
 knows the transcribed source length. Either way the source itself is bounded:
 one too long to leave room under the natural-length ceiling is refused at
-submit, before transcription. See [natural length](#natural-length). `use_continuation_adapter` defaults to
-true. Setting it false rejects `/continue`, because those semantic tokens cannot
-be decoded safely with stock NAR weights; clients should use the composed score
-continuation workflow instead.
+submit, before transcription. See [natural length](#natural-length).
+
+`semantic_tokenizer` picks how the source is read: `mothersuperior-v9`, the
+default, or `wannabe-v3` where [its GGUF is installed](realaudio-continuation.md#the-wannabetokenizer).
+`/props` lists the usable ones as `capabilities.semantic_tokenizers` and the
+server's default as `continuation_tokenizer`. A finished job reports
+`meta.semantic_tokenizer` and `meta.tokenizer_gain_db`, the loudness change the
+tokenizer needed, which is already taken back off the audio.
+
+With `mothersuperior-v9`, `use_continuation_adapter` defaults to true. Setting it
+false rejects `/continue`, because those semantic tokens cannot be decoded safely
+with stock NAR weights; clients should use the composed score continuation
+workflow instead. `wannabe-v3` renders with the stock NAR, so there it defaults
+to false.
 
 ### The source splice
 

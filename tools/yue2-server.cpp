@@ -132,6 +132,7 @@ struct Configuration {
     fs::path tokenizer;
     fs::path transcription_model;
     fs::path semantic_tokenizer_model;
+    std::string semantic_tokenizer = "mothersuperior-v9";
     std::string device;
     int threads = 0;
     bool keep_models = false;
@@ -213,6 +214,8 @@ void usage(const char * executable) {
         << "                               Explicit files instead of resolution\n"
         << "  --semantic-tokenizer-model PATH\n"
         << "                               Real-audio continuation tokenizer GGUF\n"
+        << "  --semantic-tokenizer NAME    /continue default: mothersuperior-v9 or wannabe-v3\n"
+        << "                               (YUE2_SEMANTIC_TOKENIZER)\n"
         << "  --adapters-dir DIR           LoRA discovery, default models dir (YUE2_ADAPTERS_DIR)\n"
         << "  --lora PATH[=SCALE]          Default adapter for requests without \"loras\"; repeatable\n"
         << "  --instrumental-lora REF[=SCALE]\n"
@@ -237,6 +240,18 @@ void usage(const char * executable) {
         << "Routes: GET /, GET /health, GET /props, GET /loras, POST /plan, POST /generate, POST /cover, POST /continue, POST /transcribe,\n"
         << "        GET /poll_status/<id>[?consume=1], POST /cancel/<id>, POST /unload,\n"
         << "        POST /score/transform\n";
+}
+
+// The real-audio tokenizers /continue can read its source with. The first came
+// with the continuation adapter and needs it; the second is optional, was made
+// for the stock NAR, and is picked by --semantic-tokenizer or per request.
+constexpr const char * kMothersuperiorTokenizer = "mothersuperior-v9";
+constexpr const char * kWannabeTokenizer = "wannabe-v3";
+
+void check_semantic_tokenizer(const std::string & name) {
+    if (name != kMothersuperiorTokenizer && name != kWannabeTokenizer) {
+        throw std::invalid_argument("semantic_tokenizer must be mothersuperior-v9 or wannabe-v3");
+    }
 }
 
 Configuration parse_configuration(int argc, char ** argv) {
@@ -273,6 +288,10 @@ Configuration parse_configuration(int argc, char ** argv) {
     result.transcription_model = option(argc, argv, "--transcription-model");
     result.semantic_tokenizer_model = pick(
         "--semantic-tokenizer-model", "YUE2_SEMANTIC_TOKENIZER_MODEL");
+    if (const auto value = pick("--semantic-tokenizer", "YUE2_SEMANTIC_TOKENIZER"); !value.empty()) {
+        check_semantic_tokenizer(value);
+        result.semantic_tokenizer = value;
+    }
     result.device = option(argc, argv, "--device");
     if (const auto value = option(argc, argv, "--threads"); !value.empty()) result.threads = std::stoi(value);
     if (result.threads < 0) throw std::invalid_argument("--threads cannot be negative");
@@ -453,7 +472,15 @@ fs::path resolve_transcription(const Configuration & configuration) {
     throw std::runtime_error("no sheetsage2-mert2 GGUF under " + configuration.models_dir.string());
 }
 
-fs::path resolve_semantic_tokenizer(const Configuration & configuration) {
+fs::path resolve_semantic_tokenizer(const Configuration & configuration, const std::string & name) {
+    if (name == kWannabeTokenizer) {
+        if (const auto found = find_component(
+                configuration.models_dir, "causal-semantic-tokenizer", {"F16", "F32"})) {
+            return *found;
+        }
+        throw std::runtime_error(
+            "no yue2-wannabe-tokenizer GGUF under " + configuration.models_dir.string());
+    }
     if (!configuration.semantic_tokenizer_model.empty()) {
         return configuration.semantic_tokenizer_model;
     }
@@ -718,6 +745,8 @@ struct Job {
     std::size_t semantic_prefix_frames = 0;
     bool instrumental_adapter = false;
     bool continuation_adapter = false;
+    std::string semantic_tokenizer;
+    double tokenizer_gain_db = 0.0;
     yue2::ContinuationSpliceResult splice;
     std::size_t anchored_frames = 0;
     bool abc_truncated = false;
@@ -876,7 +905,8 @@ private:
         std::string continuation;
         try {
             continuation = "{\"available\":true,\"model\":" +
-                json_path(resolve_semantic_tokenizer(configuration_)) +
+                json_path(resolve_semantic_tokenizer(configuration_, configuration_.semantic_tokenizer)) +
+                ",\"tokenizer\":" + json::quote(configuration_.semantic_tokenizer) +
                 ",\"adapter_configured\":" +
                 json_bool(!configuration_.continuation_loras.empty()) + "}";
         } catch (const std::exception & error) {
@@ -929,6 +959,7 @@ private:
         std::string body =
             "{\"success\":true,\"service\":\"yue2\",\"api_version\":1,\"version\":" +
             json::quote(yue2::version()) +
+            ",\"continuation_tokenizer\":" + json::quote(configuration_.semantic_tokenizer) +
             ",\"capabilities\":{\"plan\":true,\"generate\":true,\"transcribe\":true,\"cover\":true,\"continue\":true,"
             "\"planning_controls\":true,\"render_loras\":true,\"instrumental\":true,"
             "\"instrumental_adapter\":" + json_bool(!configuration_.instrumental_loras.empty()) + ","
@@ -938,6 +969,7 @@ private:
             "\"instrumental_methods\":[\"transfer\",\"rest\"],"
             "\"score_editing\":true,\"score_aligned_generation\":true,\"score_sampling\":true,"
             "\"continuation_splice\":true,"
+            "\"semantic_tokenizers\":" + semantic_tokenizers_json() + ","
             "\"model_downloads\":false," + kAudioFormatsJson + "," + kScoreTransformsJson +
             "},\"devices\":[";
         for (std::size_t index = 0; index < devices.size(); ++index) {
@@ -1373,15 +1405,22 @@ private:
             if (job.kind==JobKind::cover) job.transcription.melody_only=false;
         }
         if (job.kind == JobKind::continue_audio) {
-            if (!json::boolean(root, "use_continuation_adapter", true)) {
+            job.semantic_tokenizer = json::string(
+                root, "semantic_tokenizer", configuration_.semantic_tokenizer);
+            check_semantic_tokenizer(job.semantic_tokenizer);
+            const bool needs_adapter = job.semantic_tokenizer == kMothersuperiorTokenizer;
+            const bool use_adapter = json::boolean(root, "use_continuation_adapter", needs_adapter);
+            // Say now that the file is missing, not after a transcription.
+            if (!needs_adapter) resolve_semantic_tokenizer(configuration_, job.semantic_tokenizer);
+            if (needs_adapter && !use_adapter) {
                 throw std::invalid_argument(
                     "/continue cannot run with use_continuation_adapter=false; use score continuation instead");
             }
-            if (configuration_.continuation_loras.empty()) {
+            if (use_adapter && configuration_.continuation_loras.empty()) {
                 throw std::invalid_argument(
                     "/continue requires a configured --continuation-lora matching the semantic tokenizer");
             }
-            for (auto configured : configuration_.continuation_loras) {
+            if (use_adapter) for (auto configured : configuration_.continuation_loras) {
                 configured.path = resolve_adapter(configuration_, configured.path).string();
                 const auto duplicate = std::find_if(
                     job.loras.begin(), job.loras.end(),
@@ -1390,7 +1429,7 @@ private:
                     });
                 if (duplicate == job.loras.end()) job.loras.push_back(std::move(configured));
             }
-            job.continuation_adapter = true;
+            job.continuation_adapter = use_adapter;
         }
         if (song.instrumental &&
             json::boolean(root, "use_instrumental_adapter", !bare_style && configuration_.use_instrumental_adapter) &&
@@ -1526,7 +1565,10 @@ private:
                     ",\"encoding\":" + json::quote(job.encoding) +
                     ",\"instrumental_adapter\":" + json_bool(job.instrumental_adapter) +
                     ",\"continuation_adapter\":" + json_bool(job.continuation_adapter) +
-                    (job.kind == JobKind::continue_audio ? splice_json(job) : std::string()) +
+                    (job.kind == JobKind::continue_audio
+                        ? ",\"semantic_tokenizer\":" + json::quote(job.semantic_tokenizer) +
+                            ",\"tokenizer_gain_db\":" + real(job.tokenizer_gain_db) + splice_json(job)
+                        : std::string()) +
                     ",\"render_loras\":" + loras_json(job.render_loras) +
                     ",\"temperature\":" + real(job.run.generation.semantic.temperature) +
                     ",\"ode_steps\":" + std::to_string(job.run.flow.ode_steps) +
@@ -1541,6 +1583,23 @@ private:
         body += "}";
         if (consume && job.done()) jobs_.erase(found);
         return yue2::server::json_response(std::move(body));
+    }
+
+    // The ones a request can name here, with its model files installed.
+    std::string semantic_tokenizers_json() const {
+        std::string result = "[";
+        for (const char * name : {kMothersuperiorTokenizer, kWannabeTokenizer}) {
+            if (name == std::string_view(kMothersuperiorTokenizer) &&
+                configuration_.continuation_loras.empty()) continue;
+            try {
+                resolve_semantic_tokenizer(configuration_, name);
+            } catch (const std::exception &) {
+                continue;
+            }
+            if (result.size() > 1) result.push_back(',');
+            result += json::quote(name);
+        }
+        return result + "]";
     }
 
     // What was done, after any clamping, under sa3.cpp's names.
@@ -1845,8 +1904,8 @@ private:
             // The tokenizer contains its own unmodified MERT parent. Keep it
             // request-local and destroy it before loading the 3B generator.
             yue2::mert2::Encoder tokenizer(
-                resolve_semantic_tokenizer(configuration_).string(), options);
-            job.song.semantic_prefix = tokenizer.semantic_tokens_24k(samples);
+                resolve_semantic_tokenizer(configuration_, job.semantic_tokenizer).string(), options);
+            job.song.semantic_prefix = tokenizer.semantic_tokens_24k(samples, &job.tokenizer_gain_db);
         }
         if (job.song.semantic_prefix.empty()) {
             throw std::runtime_error("real-audio tokenizer produced no continuation frames");
@@ -1877,7 +1936,15 @@ private:
         control.should_cancel = [&job]() { return job.cancel.load(); };
         yue2::VaeEncoder encoder(
             resolve_generation(configuration_, job.encoding).vae.string(), options);
-        auto latents = encoder.encode(job.source.interleaved_samples.data(), samples, 2, control);
+        // The codes describe the source at the level the tokenizer read it, so
+        // the latents beside them have to be at that level too. generate() takes
+        // the gain off again.
+        auto heard = job.source.interleaved_samples;
+        if (job.tokenizer_gain_db != 0.0) {
+            const auto gain = static_cast<float>(std::pow(10.0, job.tokenizer_gain_db / 20.0));
+            for (float & sample : heard) sample *= gain;
+        }
+        auto latents = encoder.encode(heard.data(), samples, 2, control);
         // Up to the frame holding the handoff, so the crossfade is between the
         // source and its own reconstruction.
         const auto frames = std::min(
@@ -1921,6 +1988,9 @@ private:
         if (!job.keep_models) {
             generator_.reset();
             generator_loaded_.store(false);
+        }
+        if (job.kind == JobKind::continue_audio) {
+            yue2::restore_continuation_level(song.audio, job.tokenizer_gain_db);
         }
         if (job.splice_source) {
             job.splice = yue2::splice_continuation_source(
