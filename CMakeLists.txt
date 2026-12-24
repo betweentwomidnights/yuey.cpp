@@ -70,6 +70,7 @@ add_subdirectory(ggml)
 add_library(yue2 STATIC
     src/autoregressive.cpp
     src/audio.cpp
+    src/continuation_splice.cpp
     src/generation.cpp
     src/abc_score.cpp
     src/generation_pipeline.cpp
@@ -263,6 +264,11 @@ if(YUE2_BUILD_TESTS)
     target_link_libraries(yue2-audio-test PRIVATE yue2)
     yue2_enable_test_assertions(yue2-audio-test)
     add_test(NAME yue2-audio-test COMMAND yue2-audio-test)
+
+    add_executable(yue2-continuation-splice-test tests/continuation_splice_test.cpp)
+    target_link_libraries(yue2-continuation-splice-test PRIVATE yue2)
+    yue2_enable_test_assertions(yue2-continuation-splice-test)
+    add_test(NAME yue2-continuation-splice-test COMMAND yue2-continuation-splice-test)
 
     add_executable(yue2-mert2-frontend-test tests/mert2_frontend_test.cpp)
     target_link_libraries(yue2-mert2-frontend-test PRIVATE yue2)

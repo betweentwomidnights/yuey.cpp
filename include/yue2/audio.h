@@ -21,6 +21,8 @@ struct PcmAudio {
 };
 // Preserve mono/stereo channels and amplitude for VAE encoding. WAV/FLAC.
 PcmAudio read_audio_pcm(const std::filesystem::path &path);
+// The same from a complete WAV or FLAC payload already in memory.
+PcmAudio decode_audio_pcm(const std::uint8_t *bytes, std::size_t byte_count);
 
 // Reads PCM16/24/32 or IEEE-float32/64 RIFF/WAVE, averages every channel, and
 // preserves sample amplitude. It intentionally performs no peak normalization.

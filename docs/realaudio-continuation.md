@@ -68,5 +68,16 @@ yue2-server --models-dir models --encoding Q4_K_M \
 `/continue` requires the continuation adapter. This is deliberate: semantic
 tokens produced by the real-audio head should not be rendered through unrelated
 stock NAR weights. The server transcribes the input for an ABC planning prefix,
-extracts its audio-semantic prefix, extends both, and returns one reconstructed
-source-plus-continuation WAV.
+extracts its audio-semantic prefix, extends both, and returns the source audio
+with its continuation as one WAV.
+
+The opening of that WAV is the caller's recording, not a reconstruction. The
+flow is held to the source's VAE latents while it renders the new music, and
+the source is then spliced back over the opening. [The source
+splice](server.md#the-source-splice) has the request fields.
+
+A native host can do the same: put `VaeEncoder` latents in
+`FlowOptions::known_latents`, up to `continuation_handoff_seconds`, and pass
+the finished audio to `splice_continuation_source`
+(`yue2/continuation_splice.h`). The C ABI does not expose either yet; its
+`semantic_prefix` still returns the model's own rendering of the opening.

@@ -189,11 +189,11 @@ MonoAudio decode_wav_mono(const std::uint8_t *bytes,std::size_t byte_count) {
     return decode_wav_channel(bytes,byte_count);
 }
 
-PcmAudio read_audio_pcm(const std::filesystem::path &path) {
-    const auto bytes=read_file(path);PcmAudio result;
-    if(std::strcmp(sniff_audio_container(bytes.data(),bytes.size()),"flac")==0) {
+PcmAudio decode_audio_pcm(const std::uint8_t *bytes,std::size_t byte_count) {
+    PcmAudio result;
+    if(std::strcmp(sniff_audio_container(bytes,byte_count),"flac")==0) {
         unsigned int channels=0,rate=0;drflac_uint64 frames=0;
-        float *data=drflac_open_memory_and_read_pcm_frames_f32(bytes.data(),bytes.size(),&channels,&rate,&frames,nullptr);
+        float *data=drflac_open_memory_and_read_pcm_frames_f32(bytes,byte_count,&channels,&rate,&frames,nullptr);
         if(!data)throw std::runtime_error("Cannot decode VAE source FLAC");
         try {
             if(channels<1 || channels>2 || !rate || !frames)throw std::runtime_error("VAE source must be mono/stereo");
@@ -203,12 +203,12 @@ PcmAudio read_audio_pcm(const std::filesystem::path &path) {
         drflac_free(data,nullptr);
     } else {
         std::uint16_t channels=0;
-        const auto left=decode_wav_channel(bytes.data(),bytes.size(),0,&channels);
+        const auto left=decode_wav_channel(bytes,byte_count,0,&channels);
         if(channels<1 || channels>2)throw std::runtime_error("VAE source must be mono/stereo");
         result.sample_rate=left.sample_rate;result.channels=channels;
         if(channels==1)result.interleaved_samples=left.samples;
         else {
-            const auto right=decode_wav_channel(bytes.data(),bytes.size(),1);
+            const auto right=decode_wav_channel(bytes,byte_count,1);
             result.interleaved_samples.resize(left.samples.size()*2);
             for(size_t i=0;i<left.samples.size();++i) {
                 result.interleaved_samples[2*i]=left.samples[i];result.interleaved_samples[2*i+1]=right.samples[i];
@@ -217,6 +217,11 @@ PcmAudio read_audio_pcm(const std::filesystem::path &path) {
     }
     for(float x:result.interleaved_samples)if(!std::isfinite(x))throw std::runtime_error("Nonfinite VAE source audio");
     return result;
+}
+
+PcmAudio read_audio_pcm(const std::filesystem::path &path) {
+    const auto bytes=read_file(path);
+    return decode_audio_pcm(bytes.data(),bytes.size());
 }
 
 AudioInfo audio_info(const std::uint8_t * bytes, std::size_t byte_count) {

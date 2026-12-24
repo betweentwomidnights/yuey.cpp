@@ -1,5 +1,28 @@
 # changelog
 
+## unreleased
+
+**an audio continuation keeps your recording.** `/continue` returned the
+model's rendering of the whole song, opening included. it now puts the source
+audio back over the opening, as sa3.cpp and acemusic.cpp do, and hands over to
+the new music 200 ms before the source ends.
+
+pasting alone wasn't enough here. YuE2 rebuilds the opening from semantic
+codes, so it plays the same notes in its own sound: over five clips that
+opening didn't correlate with the source at all, and sat between 0.43 and 1.44
+times its level. so the source is also encoded with the YuE2 VAE, and the flow
+is held to those latents while it renders what comes next. at the handoff the
+render now matches the source (correlation 0.74 to 0.97) at the same level to
+within 2.5%, and the new music's tonal balance sits a little closer to the
+recording's, in 11 of 13 pairs with the same seed. it adds about half a second
+to a job. the model still chooses the arrangement, so the next section can
+come in quieter or louder than the source.
+
+clients get this without changing a request. `splice_source: false` returns
+the old render, `mask_overlap`, `splice_xfade` and `splice_gain_match` work as
+in sa3.cpp, `anchor_source` turns off the latents alone, and `meta.splice`
+reports what was done. see [docs/server.md](docs/server.md#the-source-splice).
+
 ## v0.3.9
 
 **ggml moves to `4789417a`,** which adds the `GGML_METAL_N_CB` environment

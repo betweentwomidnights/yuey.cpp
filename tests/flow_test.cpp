@@ -107,6 +107,36 @@ int main(int argc, char ** argv) {
         std::cerr << "YuE2 NAR flow exceeds parity tolerance\n";
         return 1;
     }
+    // Known latents come back exactly and steer the frames after them.
+    if (codec.size() > 1) {
+        const auto held = codec.size() / 2 * 64;
+        auto anchored = flow;
+        for (std::size_t index = 0; index < held; ++index) {
+            anchored.known_latents.push_back(0.5F * expected[index] + 0.25F);
+        }
+        const auto continued = model.synthesize_latents(prefix, codec, noise, anchored);
+        if (continued.size() != actual.size() ||
+            !std::equal(anchored.known_latents.begin(), anchored.known_latents.end(), continued.begin())) {
+            std::cerr << "YuE2 flow did not hold its known latents\n";
+            return 1;
+        }
+        double moved = 0.0;
+        for (std::size_t index = held; index < continued.size(); ++index) {
+            if (!std::isfinite(continued[index])) throw std::runtime_error("non-finite anchored latent");
+            moved += std::abs(continued[index] - actual[index]);
+        }
+        std::cout << "anchored_frames=" << held / 64
+                  << " mean_change_after=" << moved / (continued.size() - held) << "\n";
+        if (!(moved > 0.0)) {
+            std::cerr << "YuE2 known latents did not reach the frames after them\n";
+            return 1;
+        }
+        anchored.known_latents.pop_back();
+        bool refused = false;
+        try { (void)model.synthesize_latents(prefix, codec, noise, anchored); }
+        catch (const std::invalid_argument &) { refused = true; }
+        if (!refused) throw std::runtime_error("a partial known latent frame was accepted");
+    }
     yue2::VaeRuntimeOptions vae_options;
     vae_options.device = options.device;
     yue2::VaeDecoder decoder(argv[2], vae_options);

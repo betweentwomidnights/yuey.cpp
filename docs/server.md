@@ -232,17 +232,16 @@ pipeline stages directly:
 3. **Continue** sends the source WAV to `/continue`. SheetSage2 supplies the ABC
    planning prefix while the dedicated real-audio tokenizer supplies a 25 Hz
    semantic prefix. YuE2 extends both, and the matching continuation NAR adapter
-   reconstructs the source-plus-tail result. This is audio-semantic continuation
-   rather than the older cover-then-continue approximation, though the result is
-   still a model reconstruction rather than a bit-exact waveform splice. The
+   renders the new music from the source's own latents. The source audio itself
+   is then put back over the opening, so only what follows it is generated; see
+   [the source splice](#the-source-splice). The
    response includes the extended ABC, transcription MIDI,
    `semantic_prefix_frames`, and `semantic_prefix_duration`.
 
 The standalone UI exposes two continuation methods. **Score continuation** is
 the default: it calls `/transcribe`, then `/generate` with the recovered ABC as
-`abc_prefix`. **Audio continuation** is opt-in and calls `/continue`; it carries
-the source's semantic audio forward, but reconstructs the entire result through
-the real-audio decoder and can therefore lose fidelity relative to the input.
+`abc_prefix`. **Audio continuation** is opt-in and calls `/continue`; it keeps
+the source recording as the opening and carries its semantic audio forward.
 The shared piano-roll editor is mounted directly inside Create or Remix instead
 of acting as a third workflow. It edits `abc`, which remains the interchange
 representation sent back to generation; transcription events continue to
@@ -520,6 +519,39 @@ submit, before transcription. See [natural length](#natural-length). `use_contin
 true. Setting it false rejects `/continue`, because those semantic tokens cannot
 be decoded safely with stock NAR weights; clients should use the composed score
 continuation workflow instead.
+
+### The source splice
+
+`/continue` returns the caller's own audio up to the handoff, then the new
+music. Two things happen, and the second depends on the first:
+
+1. The source is encoded with the YuE2 VAE, and the flow holds the opening to
+   those latents at every step. Semantic codes carry the notes but not the
+   recording: without this the model performs the opening again in its own
+   sound and level, and the new music follows that performance.
+2. After decoding, the source replaces the opening, with a short crossfade
+   ending at the handoff. A take that then peaks above full scale is brought to
+   0.98 by one gain over all of it.
+
+| Field | Default | |
+|---|---|---|
+| `splice_source` | `true` | `false` returns the model's whole render, as before |
+| `mask_overlap` | `0.2` | seconds before the end of the source where the model takes over (0–10) |
+| `splice_xfade` | `0.03` | crossfade seconds, ending at the handoff (0–1) |
+| `anchor_source` | as `splice_source` | hold the flow to the source's latents |
+| `splice_gain_match` | `false`, or `true` without `anchor_source` | scale the source to the level of the opening it replaces |
+
+The names are sa3.cpp's, except `anchor_source`. Bad values are refused with
+`400` at submit. A finished job reports what was done, after clamping, as
+`meta.splice`: `splice_applied`, `splice_end_seconds`, `splice_xfade_applied`,
+`splice_gain`, `mask_overlap`, `output_gain` and `source_anchored`. When
+`splice_gain` and `output_gain` are both 1 and the upload is 48 kHz stereo, the
+opening is the upload's own samples up to the crossfade. Other rates are
+resampled to 48 kHz. `/props` lists `continuation_splice` among its
+capabilities.
+
+The splice cannot make the model write a quieter or louder next section than
+it chose to, so a change in arrangement at the join is still possible.
 
 ### Natural length
 

@@ -439,7 +439,7 @@
     }
     $('continue-method-audio').disabled = !audioAvailable;
     $('continue-method-help').textContent = audio
-      ? "opt-in: extends the source's semantic audio tokens as well as its score. continuity is stronger, but the complete result is reconstructed and may lose fidelity."
+      ? "opt-in: keeps your recording as the opening and continues it from its audio as well as its score. only the new music is generated."
       : ($('style-lora').value ? 'style adapters use score continuation: the source supplies the composition and the selected adapter supplies the sound palette.' : 'transcribes the composition and renders a fresh continuation from its score. this is the default because it avoids real-audio codec loss.');
     if (state.transformMode === 'continue') {
       $('transform-run').textContent = audio ? 'continue from audio' : 'continue from score';
@@ -1135,7 +1135,8 @@
     const adapters = [result.meta?.instrumental_adapter ? 'instrumental adapter' : '', result.meta?.continuation_adapter ? 'real-audio adapter' : '', ...(result.meta?.render_loras || []).map(x => `${x.name} × ${x.strength}`)].filter(Boolean);
     const adapterText = adapters.length ? ` · ${adapters.join(' + ')}` : ' · no automatic adapter';
     const sampling = result.meta?.ode_steps ? ` · temp ${result.meta.temperature} · ${result.meta.ode_steps} decoder steps` : '';
-    const meta = `${Number(result.meta?.duration || 0).toFixed(1)} sec${bars} · seed ${result.seed} · ${result.encoding || result.meta?.encoding || state.encoding}${adapterText}${sampling}${warning}`;
+    const kept = result.meta?.splice?.splice_applied ? ` · your audio to ${Number(result.meta.splice.splice_end_seconds).toFixed(1)} sec` : '';
+    const meta = `${Number(result.meta?.duration || 0).toFixed(1)} sec${kept}${bars} · seed ${result.seed} · ${result.encoding || result.meta?.encoding || state.encoding}${adapterText}${sampling}${warning}`;
     if (destination === 'transform') {
       $('remix-player').src = wavUrl; $('save-remix').href = wavUrl;
       $('remix-audio').hidden = false; $('save-remix').hidden = false;
