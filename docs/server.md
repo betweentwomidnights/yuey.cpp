@@ -533,7 +533,9 @@ With `mothersuperior-v9`, `use_continuation_adapter` defaults to true. Setting i
 false rejects `/continue`, because those semantic tokens cannot be decoded safely
 with stock NAR weights; clients should use the composed score continuation
 workflow instead. `wannabe-v3` renders with the stock NAR, so there it defaults
-to false.
+to false, and it is read only from a request that names the tokenizer itself.
+That way a client written for the first tokenizer works unchanged on a server
+started with `--semantic-tokenizer wannabe-v3`.
 
 ### The source splice
 

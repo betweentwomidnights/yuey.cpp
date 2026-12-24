@@ -32,8 +32,7 @@ version of the opening followed the recording more closely with it. the new musi
 measured about the same, except on one clip whose continuation used to drop by
 15 to 24 dB and no longer does. it needs no continuation adapter. download the
 checkpoint from its author, convert it with the new `yue2-tokenizer-convert`,
-then send
-`semantic_tokenizer: "wannabe-v3"` or start the server with
+then send `semantic_tokenizer: "wannabe-v3"` or start the server with
 `--semantic-tokenizer wannabe-v3`. nothing changes without it. it isn't in the
 model downloads, because its page states no license of its own. see
 [docs/realaudio-continuation.md](docs/realaudio-continuation.md#the-wannabetokenizer).

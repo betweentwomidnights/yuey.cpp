@@ -1409,7 +1409,13 @@ private:
                 root, "semantic_tokenizer", configuration_.semantic_tokenizer);
             check_semantic_tokenizer(job.semantic_tokenizer);
             const bool needs_adapter = job.semantic_tokenizer == kMothersuperiorTokenizer;
-            const bool use_adapter = json::boolean(root, "use_continuation_adapter", needs_adapter);
+            // Clients that name no tokenizer send this for the first one, so
+            // when the server's default is the other it is not a request for
+            // an adapter that tokenizer was not made for.
+            const bool use_adapter =
+                (needs_adapter || root.find("semantic_tokenizer") != nullptr)
+                    ? json::boolean(root, "use_continuation_adapter", needs_adapter)
+                    : false;
             // Say now that the file is missing, not after a transcription.
             if (!needs_adapter) resolve_semantic_tokenizer(configuration_, job.semantic_tokenizer);
             if (needs_adapter && !use_adapter) {
