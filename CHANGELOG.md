@@ -37,6 +37,17 @@ then send `semantic_tokenizer: "wannabe-v3"` or start the server with
 model downloads, because its page states no license of its own. see
 [docs/realaudio-continuation.md](docs/realaudio-continuation.md#the-wannabetokenizer).
 
+**`keep_models: true` no longer runs an 8 GB card out of memory.** on Vulkan, a
+few `/continue` jobs in a row could end in `ErrorDeviceLost` while
+transcribing, and the server then hung. the resident generator was holding on
+to its 1.8 GB decode buffer, so the transcriber loaded beside it filled the
+card, Windows paged GPU memory to system RAM, and the stalled work hit the GPU
+timeout. the VAE now frees that buffer after each decode, and before loading a
+model beside a resident one the server checks free memory and releases the
+resident one if they don't fit. the generator's weights are released before
+the decode on the same terms. the default, which unloads between jobs, ran
+the same jobs without failing.
+
 ## v0.3.9
 
 **ggml moves to `4789417a`,** which adds the `GGML_METAL_N_CB` environment

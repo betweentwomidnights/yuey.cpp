@@ -121,6 +121,8 @@ int main() {
   // This call must remain safe on a CPU-only build; actual device presence is
   // backend/platform dependent and therefore is not asserted.
   (void)yue2::available_devices();
+  (void)yue2::inference_device();
+  assert(!yue2::inference_device("cpu"));
 
   std::error_code error;
   fs::remove_all(root, error);

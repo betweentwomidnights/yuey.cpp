@@ -179,6 +179,24 @@ DeviceType convert_device_type(enum ggml_backend_dev_type type) {
   return DeviceType::unknown;
 }
 
+DeviceInfo describe_device(ggml_backend_dev_t device, std::size_t index) {
+  ggml_backend_dev_props properties{};
+  ggml_backend_dev_get_props(device, &properties);
+  auto *registration = ggml_backend_dev_backend_reg(device);
+  DeviceInfo info;
+  info.index = index;
+  info.name = properties.name ? properties.name : "";
+  info.description = properties.description ? properties.description : "";
+  info.backend = registration && ggml_backend_reg_name(registration)
+                     ? ggml_backend_reg_name(registration)
+                     : "";
+  info.id = properties.device_id ? properties.device_id : "";
+  info.type = convert_device_type(properties.type);
+  info.memory_free_bytes = properties.memory_free;
+  info.memory_total_bytes = properties.memory_total;
+  return info;
+}
+
 } // namespace
 
 const char *device_type_name(DeviceType type) noexcept {
@@ -207,23 +225,20 @@ std::vector<DeviceInfo> available_devices() {
     auto *device = ggml_backend_dev_get(index);
     if (!device)
       continue;
-    ggml_backend_dev_props properties{};
-    ggml_backend_dev_get_props(device, &properties);
-    auto *registration = ggml_backend_dev_backend_reg(device);
-    DeviceInfo info;
-    info.index = index;
-    info.name = properties.name ? properties.name : "";
-    info.description = properties.description ? properties.description : "";
-    info.backend = registration && ggml_backend_reg_name(registration)
-                       ? ggml_backend_reg_name(registration)
-                       : "";
-    info.id = properties.device_id ? properties.device_id : "";
-    info.type = convert_device_type(properties.type);
-    info.memory_free_bytes = properties.memory_free;
-    info.memory_total_bytes = properties.memory_total;
-    result.push_back(std::move(info));
+    result.push_back(describe_device(device, index));
   }
   return result;
+}
+
+std::optional<DeviceInfo> inference_device(const std::string &requested) {
+  auto *selected = detail::select_accelerator(
+      requested.empty() ? nullptr : requested.c_str());
+  for (std::size_t index = 0; selected && index < ggml_backend_dev_count();
+       ++index) {
+    if (ggml_backend_dev_get(index) == selected)
+      return describe_device(selected, index);
+  }
+  return std::nullopt;
 }
 
 std::vector<ModelFileInfo>

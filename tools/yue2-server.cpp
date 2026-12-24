@@ -1839,11 +1839,15 @@ private:
         const bool cover = job.kind == JobKind::cover;
         const bool continuation = job.kind == JobKind::continue_audio;
         update(job, "transcribing", "load", 0, 0, 0);
+        const auto transcription_model = resolve_transcription(configuration_);
+        make_room(
+            (transcriber_ ? 0 : file_bytes(transcription_model)) + kEncoderWorkingBytes,
+            generator_, generator_loaded_, "generator");
         if (!transcriber_) {
             yue2::TranscriberRuntimeOptions options;
             options.device = configuration_.device;
             options.threads = configuration_.threads;
-            transcriber_ = std::make_unique<yue2::Transcriber>(resolve_transcription(configuration_), options);
+            transcriber_ = std::make_unique<yue2::Transcriber>(transcription_model, options);
             transcriber_loaded_.store(true);
         }
         yue2::TranscriptionControl control;
@@ -1909,8 +1913,11 @@ private:
         {
             // The tokenizer contains its own unmodified MERT parent. Keep it
             // request-local and destroy it before loading the 3B generator.
-            yue2::mert2::Encoder tokenizer(
-                resolve_semantic_tokenizer(configuration_, job.semantic_tokenizer).string(), options);
+            const auto tokenizer_model =
+                resolve_semantic_tokenizer(configuration_, job.semantic_tokenizer);
+            make_room(file_bytes(tokenizer_model) + kEncoderWorkingBytes,
+                generator_, generator_loaded_, "generator");
+            yue2::mert2::Encoder tokenizer(tokenizer_model.string(), options);
             job.song.semantic_prefix = tokenizer.semantic_tokens_24k(samples, &job.tokenizer_gain_db);
         }
         if (job.song.semantic_prefix.empty()) {
@@ -1940,8 +1947,10 @@ private:
         options.threads = configuration_.threads;
         yue2::VaeEncodeControl control;
         control.should_cancel = [&job]() { return job.cancel.load(); };
-        yue2::VaeEncoder encoder(
-            resolve_generation(configuration_, job.encoding).vae.string(), options);
+        const auto vae = resolve_generation(configuration_, job.encoding).vae;
+        make_room(file_bytes(vae) + kEncoderWorkingBytes,
+            generator_, generator_loaded_, "generator");
+        yue2::VaeEncoder encoder(vae.string(), options);
         // The codes describe the source at the level the tokenizer read it, so
         // the latents beside them have to be at that level too. generate() takes
         // the gain off again.
@@ -2076,11 +2085,21 @@ private:
                 [](const yue2::LoraAdapterSpec & a, const yue2::LoraAdapterSpec & b) {
                     return a.path == b.path && a.strength == b.strength;
                 });
-        if (same) return;
         // Adapters are bound at construction, so a different set reloads.
-        generator_.reset();
-        generator_loaded_.store(false);
+        if (!same) {
+            generator_.reset();
+            generator_loaded_.store(false);
+        }
         const auto paths = resolve_generation(configuration_, encoding);
+        std::uint64_t needed = kGeneratorWorkingBytes +
+            kVaeDecodeBytesPerFrame * static_cast<std::uint64_t>(configuration_.vae_tile_frames + 32);
+        if (!same) {
+            needed += file_bytes(paths.model) + file_bytes(paths.vae);
+            for (const auto & lora : loras) needed += file_bytes(lora.path);
+            for (const auto & lora : render_loras) needed += file_bytes(lora.path);
+        }
+        make_room(needed, transcriber_, transcriber_loaded_, "transcriber");
+        if (same) return;
         yue2::GenerationPipelineOptions options;
         options.autoregressive.device = configuration_.device;
         options.autoregressive.threads = configuration_.threads;
@@ -2093,6 +2112,37 @@ private:
         generator_render_loras_ = render_loras;
         generator_encoding_ = encoding;
         generator_loaded_.store(true);
+    }
+
+    // Beyond the weights: graph buffers, KV caches, and a margin for whatever
+    // else is using the card.
+    static constexpr std::uint64_t kEncoderWorkingBytes = 1280ULL << 20;
+    static constexpr std::uint64_t kGeneratorWorkingBytes = 768ULL << 20;
+    static constexpr std::uint64_t kVaeDecodeBytesPerFrame = 3600ULL << 10;
+
+    static std::uint64_t file_bytes(const fs::path & path) {
+        std::error_code error;
+        const auto size = fs::file_size(path, error);
+        return error ? 0 : static_cast<std::uint64_t>(size);
+    }
+
+    // keep_models can leave one model resident while a job loads another. Vulkan
+    // grants memory the card doesn't have and pages it through system RAM; a
+    // submission then outlasts the OS GPU timeout and the device is lost, which
+    // this process can't recover from. So when the next stage doesn't fit beside
+    // the idle model, release that model and let it reload when it's needed.
+    template <typename Model>
+    void make_room(std::uint64_t needed, std::unique_ptr<Model> & idle,
+        std::atomic<bool> & loaded, const char * name) {
+        if (!idle) return;
+        const auto device = yue2::inference_device(configuration_.device);
+        if (!device || device->memory_free_bytes >= needed) return;
+        std::fprintf(stderr,
+            "[yuey] releasing the resident %s: the next stage needs %llu MiB, %llu MiB free\n",
+            name, static_cast<unsigned long long>(needed >> 20),
+            static_cast<unsigned long long>(device->memory_free_bytes >> 20));
+        idle.reset();
+        loaded.store(false);
     }
 
     void release_models() {
