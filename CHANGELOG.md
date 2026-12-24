@@ -1,6 +1,6 @@
 # changelog
 
-## unreleased
+## v0.3.11
 
 **the server can keep recordings by default.** `--splice-source`, or
 `YUE2_SPLICE_SOURCE=1`, turns `splice_source` on for `/continue` requests that
