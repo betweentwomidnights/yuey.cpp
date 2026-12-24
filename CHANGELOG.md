@@ -1,6 +1,6 @@
 # changelog
 
-## unreleased
+## v0.3.10
 
 **an audio continuation can keep your recording.** `/continue` returns the
 model's rendering of the whole song, opening included. with
@@ -47,6 +47,12 @@ model beside a resident one the server checks free memory and releases the
 resident one if they don't fit. the generator's weights are released before
 the decode on the same terms. the default, which unloads between jobs, ran
 the same jobs without failing.
+
+**ggml moves to `b0281cbe`,** upstream v1.2.0 with our shared patches. the bump
+checks compared transcription, generation and training outputs on CUDA, Vulkan
+and Metal before and after, and they matched byte for byte. it also adds two
+things yuey.cpp doesn't turn on: `GGML_CUDA_GRAPHS_PRE_VOLTA=1`, which allows
+CUDA graphs on Pascal cards, and splitting a graph so only part of it replays.
 
 ## v0.3.9
 
