@@ -1,5 +1,6 @@
 #include "yue2/vae.h"
 #include "gguf_model.h"
+#include "vae_snake.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -20,12 +21,6 @@ ggml_tensor *f32(ggml_context *ctx,ggml_tensor *x) {
 ggml_tensor *channel(ggml_context *ctx,ggml_tensor *x) {
     return ggml_reshape_2d(ctx,f32(ctx,x),1,ggml_nelements(x));
 }
-ggml_tensor *snake(ggml_context *ctx,detail::GgufModel &model,ggml_tensor *x,const std::string &name) {
-    auto *alpha=ggml_exp(ctx,channel(ctx,model.get(name+".alpha")));
-    auto *beta=ggml_scale_bias(ctx,ggml_exp(ctx,channel(ctx,model.get(name+".beta"))),1.0f,1e-9f);
-    auto *sine=ggml_sin(ctx,ggml_mul(ctx,x,alpha));
-    return ggml_add(ctx,x,ggml_div(ctx,ggml_sqr(ctx,sine),beta));
-}
 ggml_tensor *conv(ggml_context *ctx,detail::GgufModel &model,ggml_tensor *x,
                   const std::string &name,int stride=1,int dilation=1,int padding=-1) {
     auto *weight=f32(ctx,model.get(name+".weight"));
@@ -42,20 +37,20 @@ ggml_tensor *conv(ggml_context *ctx,detail::GgufModel &model,ggml_tensor *x,
     ggml_mul_mat_set_prec(output,GGML_PREC_F32);
     return ggml_add(ctx,output,channel(ctx,model.get(name+".bias")));
 }
-ggml_tensor *encode_graph(ggml_context *ctx,detail::GgufModel &model,ggml_tensor *x) {
+ggml_tensor *encode_graph(ggml_context *ctx,detail::GgufModel &model,const detail::SnakeFactors &snakes,ggml_tensor *x) {
     x=conv(ctx,model,x,"encoder.layers.0");
     for(size_t layer=0;layer<kStrides.size();++layer) {
         const auto prefix="encoder.layers."+std::to_string(layer+1)+".layers";
         for(int unit=0;unit<3;++unit) {
             const auto name=prefix+"."+std::to_string(unit)+".layers";
             const int dilation=unit==0?1:unit==1?3:9;
-            auto *y=conv(ctx,model,snake(ctx,model,x,name+".0"),name+".1",1,dilation);
-            y=conv(ctx,model,snake(ctx,model,y,name+".2"),name+".3");
+            auto *y=conv(ctx,model,snakes.apply(ctx,x,name+".0"),name+".1",1,dilation);
+            y=conv(ctx,model,snakes.apply(ctx,y,name+".2"),name+".3");
             x=ggml_add(ctx,x,y);
         }
-        x=conv(ctx,model,snake(ctx,model,x,prefix+".3"),prefix+".4",kStrides[layer],1,(kStrides[layer]+1)/2);
+        x=conv(ctx,model,snakes.apply(ctx,x,prefix+".3"),prefix+".4",kStrides[layer],1,(kStrides[layer]+1)/2);
     }
-    return conv(ctx,model,snake(ctx,model,x,"encoder.layers.7"),"encoder.layers.8");
+    return conv(ctx,model,snakes.apply(ctx,x,"encoder.layers.7"),"encoder.layers.8");
 }
 }
 
@@ -99,6 +94,7 @@ public:
             snake_shape(prefix+".3",channels);convolution_shape(prefix+".4",kStrides[layer]*2,channels,outputs[layer]);channels=outputs[layer];
         }
         snake_shape("encoder.layers.7",2048);convolution_shape("encoder.layers.8",3,2048,128);
+        snakes=std::make_unique<detail::SnakeFactors>(model,"encoder.",1e-9f);
         ggml_backend_t backends[]={model.backend(),nullptr};size_t count=1;
         auto *device=ggml_backend_get_device(model.backend());
         if(device && ggml_backend_dev_type(device)!=GGML_BACKEND_DEVICE_TYPE_CPU) {
@@ -140,7 +136,7 @@ private:
         if(!ctx)throw std::runtime_error("Cannot allocate encoder graph context");
         auto *input=ggml_new_tensor_2d(ctx.get(),GGML_TYPE_F32,2,samples);ggml_set_input(input);
         auto *x=ggml_cont(ctx.get(),ggml_transpose(ctx.get(),input));
-        auto *posterior=encode_graph(ctx.get(),model,x);
+        auto *posterior=encode_graph(ctx.get(),model,*snakes,x);
         if(posterior->ne[1]!=128)throw std::runtime_error("Unexpected VAE posterior shape");
         auto *mean=ggml_view_2d(ctx.get(),posterior,posterior->ne[0],64,posterior->nb[1],0);
         auto *output=ggml_cont(ctx.get(),ggml_transpose(ctx.get(),mean));
@@ -161,6 +157,7 @@ private:
         return result;
     }
     detail::GgufModel model;
+    std::unique_ptr<detail::SnakeFactors> snakes;
     ggml_backend_t cpu=nullptr;
     ggml_backend_sched_t scheduler=nullptr;
     std::mutex mutex;
