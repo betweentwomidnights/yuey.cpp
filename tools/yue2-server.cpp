@@ -1074,10 +1074,11 @@ private:
         return yue2::server::json_response(std::move(body));
     }
 
-    // Named and defaulted as in sa3.cpp, so a client's controls carry over.
+    // Named as in sa3.cpp, so a client's controls carry over. Off unless asked
+    // for: without it /continue returns the model's whole render.
     static void parse_splice(
         const json::Value & root, Job & job, const std::vector<std::uint8_t> & upload) {
-        job.splice_source = json::boolean(root, "splice_source", true);
+        job.splice_source = json::boolean(root, "splice_source", false);
         job.anchor_source = json::boolean(root, "anchor_source", job.splice_source);
         auto & options = job.splice_options;
         // An anchored render is already at the source's level, so the source

@@ -232,16 +232,19 @@ pipeline stages directly:
 3. **Continue** sends the source WAV to `/continue`. SheetSage2 supplies the ABC
    planning prefix while the dedicated real-audio tokenizer supplies a 25 Hz
    semantic prefix. YuE2 extends both, and the matching continuation NAR adapter
-   renders the new music from the source's own latents. The source audio itself
-   is then put back over the opening, so only what follows it is generated; see
+   reconstructs the source-plus-tail result. This is audio-semantic continuation
+   rather than the older cover-then-continue approximation, though the result is
+   a model reconstruction unless the request asks for
    [the source splice](#the-source-splice). The
    response includes the extended ABC, transcription MIDI,
    `semantic_prefix_frames`, and `semantic_prefix_duration`.
 
 The standalone UI exposes two continuation methods. **Score continuation** is
 the default: it calls `/transcribe`, then `/generate` with the recovered ABC as
-`abc_prefix`. **Audio continuation** is opt-in and calls `/continue`; it keeps
-the source recording as the opening and carries its semantic audio forward.
+`abc_prefix`. **Audio continuation** is opt-in and calls `/continue`; it carries
+the source's semantic audio forward, but reconstructs the entire result through
+the real-audio decoder and can therefore lose fidelity relative to the input.
+Its **keep my recording** checkbox sends `splice_source`.
 The shared piano-roll editor is mounted directly inside Create or Remix instead
 of acting as a third workflow. It edits `abc`, which remains the interchange
 representation sent back to generation; transcription events continue to
@@ -522,8 +525,9 @@ continuation workflow instead.
 
 ### The source splice
 
-`/continue` returns the caller's own audio up to the handoff, then the new
-music. Two things happen, and the second depends on the first:
+With `splice_source: true`, `/continue` returns the caller's own audio up to the
+handoff, then the new music. It is off by default while it is being evaluated.
+Two things happen, and the second depends on the first:
 
 1. The source is encoded with the YuE2 VAE, and the flow holds the opening to
    those latents at every step. Semantic codes carry the notes but not the
@@ -535,7 +539,7 @@ music. Two things happen, and the second depends on the first:
 
 | Field | Default | |
 |---|---|---|
-| `splice_source` | `true` | `false` returns the model's whole render, as before |
+| `splice_source` | `false` | put the source back over the opening; off, the result is the model's whole render |
 | `mask_overlap` | `0.2` | seconds before the end of the source where the model takes over (0–10) |
 | `splice_xfade` | `0.03` | crossfade seconds, ending at the handoff (0–1) |
 | `anchor_source` | as `splice_source` | hold the flow to the source's latents |
