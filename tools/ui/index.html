@@ -1085,6 +1085,8 @@
       state.runtimeOnline = true;
       if (full || !wasOnline || !state.props) {
         const [props, adapters] = await Promise.all([api('/props'), api('/loras')]);
+        // The server's default, once: a reconnect keeps the box as it was left.
+        if (!state.props) $('splice-source').checked = Boolean(props.continuation_splice_source);
         state.props = props;
         renderStyleOptions(adapters.loras || []);
         renderProps();

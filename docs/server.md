@@ -50,6 +50,7 @@ yue2-server --models-dir models --encoding Q4_K_M
 # --model/--vae/--tokenizer/--transcription-model PATH  explicit files
 # --semantic-tokenizer-model PATH
 # --semantic-tokenizer NAME  mothersuperior-v9 (default) or wannabe-v3
+# --splice-source          /continue keeps the recording unless a request says otherwise
 # --adapters-dir DIR  --lora PATH[=SCALE]  --threads N  --max-body-mb N
 # --natural-max-seconds N  ceiling on planner-chosen length (default 180, 0 = off)
 # --planning-overrun N     plan at most N times what is kept (default 2, 0 = off)
@@ -254,7 +255,8 @@ the default: it calls `/transcribe`, then `/generate` with the recovered ABC as
 `abc_prefix`. **Audio continuation** is opt-in and calls `/continue`; it carries
 the source's semantic audio forward, but reconstructs the entire result through
 the real-audio decoder and can therefore lose fidelity relative to the input.
-Its **keep my recording** checkbox sends `splice_source`.
+Its **keep my recording** checkbox sends `splice_source`, and starts at the
+server's default.
 The shared piano-roll editor is mounted directly inside Create or Remix instead
 of acting as a third workflow. It edits `abc`, which remains the interchange
 representation sent back to generation; transcription events continue to
@@ -549,6 +551,9 @@ started with `--semantic-tokenizer wannabe-v3`.
 
 With `splice_source: true`, `/continue` returns the caller's own audio up to the
 handoff, then the new music. It is off by default while it is being evaluated.
+`--splice-source`, or `YUE2_SPLICE_SOURCE=1`, turns it on for requests that
+leave the field out; `splice_source: false` still turns it off for one request.
+`/props` reports the server's default as `continuation_splice_source`.
 Two things happen, and the second depends on the first:
 
 1. The source is encoded with the YuE2 VAE, and the flow holds the opening to
@@ -561,7 +566,7 @@ Two things happen, and the second depends on the first:
 
 | Field | Default | |
 |---|---|---|
-| `splice_source` | `false` | put the source back over the opening; off, the result is the model's whole render |
+| `splice_source` | `false`, or `true` with `--splice-source` | put the source back over the opening; off, the result is the model's whole render |
 | `mask_overlap` | `0.2` | seconds before the end of the source where the model takes over (0–10) |
 | `splice_xfade` | `0.03` | crossfade seconds, ending at the handoff (0–1) |
 | `anchor_source` | as `splice_source` | hold the flow to the source's latents |
