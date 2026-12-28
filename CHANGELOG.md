@@ -1,5 +1,11 @@
 # changelog
 
+## v0.3.12
+
+**rephrase a score in 6/8.** the score editor can regroup a 4/4 score around
+two dotted-quarter beats per bar. the edit keeps the pitches, chord symbols
+and ties, and adjusts the tempo to keep the song close to its original length.
+
 ## v0.3.11
 
 **the server can keep recordings by default.** `--splice-source`, or

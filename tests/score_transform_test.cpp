@@ -54,6 +54,25 @@ int main() {
     assert(rejects([&] { return yue2::scale_abc_tempo(quarter, 0.5); }));  // 13 bpm
     assert(rejects([&] { return yue2::scale_abc_tempo(score("C", "300", "z32|", "z32|"), 2.0); }));
 
+    // Keep the two voices and cross-bar tie, including a short chorus bar
+    // in 3/4. The tempo compensates for the change in total score ticks.
+    const auto mixed = score("Cm", "120",
+        "\"Cm\"=g8=g8=f8^d4=g4-|\nM:3/4\n\"Fm7\"=g24|",
+        "Z|\nM:3/4\nZ|");
+    const auto compound = yue2::rephrase_abc_6_8(mixed);
+    assert(compound.find("M:6/8\n") != std::string::npos);
+    assert(compound.find("Q:1/4=103\n") != std::string::npos);
+    assert(compound.find("\"Cm\"=g4=g2 =f2_e2=g2-|\n\"Fm7\"=g12|") != std::string::npos);
+    assert(compound.find("M:3/4") == std::string::npos);
+    assert(yue2::rephrase_abc_6_8(compound) == compound);
+    auto mislabelled = mixed;
+    mislabelled.replace(mislabelled.find("M:4/4"), 5, "M:6/8");
+    assert(yue2::rephrase_abc_6_8(mislabelled) == compound);
+    auto odd = score("C", "120", "z28|", "z28|");
+    odd.replace(odd.find("M:4/4"), 5, "M:7/8");
+    assert(rejects([&] { return yue2::rephrase_abc_6_8(odd); }));
+    assert(rejects([&] { return yue2::rephrase_abc_6_8(score("C", "120", "Z4097|", "Z4097|")); }));
+
     // Up a whole tone: E flat major becomes F major, and so do its chords.
     check(yue2::transpose_abc(source, 2), score("F", "100",
         "\"F\"=f8=g8=a16-|\"Dm\"=a16z16|",

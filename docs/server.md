@@ -709,6 +709,7 @@ no model, and it works while a render is running.
 | `melody_to_instrument` | The instrumental melody transfer: Vocal notes move into Ins, and Vocal keeps its chords over rests. |
 | `swap_lanes` | Exchanges the two lanes' notes, so the instrument part is sung and the melody played. Chord symbols stay on Vocal. |
 | `drop_chords` | Removes every chord symbol and leaves notes and rests where they were, so the model harmonises the melody itself. On a score with no melody it has little to go on: a chordless scaffold comes back as drums over one chord. |
+| `rephrase_6_8` | Regroups a two-voice 4/4 score around two dotted-quarter beats per bar. It preserves pitches, chord symbols and ties, and adjusts tempo to keep the duration close to the original. YuE2 rounds the result to a whole BPM. A score already in 6/8 comes back unchanged. |
 
 A successful response is `{success, op, changed, bars, bpm, abc}`, plus `note`
 when the edit had to round. A score the edit leaves alone comes back exactly as
@@ -716,8 +717,8 @@ it went in, with `changed:false`; otherwise only bars that change are
 rewritten, and rewritten notes carry explicit accidentals. Every result is
 checked to render before it is returned. A score outside the native dialect,
 or an edit that cannot apply, is a `400` naming the reason, and so is a score
-over 1 MB (a 900-second song is tens of KB). The edits run in linear time: a
-565 KB single-section score, 17,000 bars, takes about 0.1 s for any op.
+over 1 MB (a 900-second song is tens of KB). The meter edit accepts up to
+4,096 bars.
 
 Notes are read the way upstream YuE2's ABC tools read the dialect, and the
 MIDI export reads them the same way. An accidental lasts to the barline and

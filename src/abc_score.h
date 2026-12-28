@@ -65,7 +65,7 @@ struct Parsed {
 };
 
 // Throws std::invalid_argument on anything outside the dialect.
-Parsed parse(const std::string & abc);
+Parsed parse(const std::string & abc, std::size_t max_bars = 0);
 
 // Explicit spelling, as SheetSage2 writes it: flats in flat keys, sharps
 // otherwise, "=" on every natural.
@@ -75,7 +75,8 @@ std::string spell(int pitch, const std::string & key);
 // segment's marks at their ticks. A note that runs past a bar or a mark is
 // tied through it. `notes` must be one lane: in time order, not overlapping.
 std::string write_bars(const Segment & segment, const std::vector<Span> & notes,
-                       std::uint64_t unit_ticks, const std::string & key);
+                       std::uint64_t unit_ticks, const std::string & key,
+                       std::uint64_t beat_ticks = 0);
 
 // Rebuilds the score: a changed line is rejoined from its segments, a line in
 // `replaced` is taken as given, and every other line is kept exactly. Throws
