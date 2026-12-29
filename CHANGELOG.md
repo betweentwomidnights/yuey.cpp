@@ -1,5 +1,11 @@
 # changelog
 
+## v0.3.14
+
+**rephrase a 3/4 score in 4/4.** it keeps the tempo and holds the last beat of
+each bar for two. when a meter edit can't take a score, the error now names the
+bar in the way.
+
 ## v0.3.13
 
 **transcriptions keep their beat.** with chords on, SheetSage2 sometimes loses

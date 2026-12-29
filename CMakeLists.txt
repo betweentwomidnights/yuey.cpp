@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(yue2_cpp VERSION 0.3.13 LANGUAGES C CXX)
+project(yue2_cpp VERSION 0.3.14 LANGUAGES C CXX)
 
 include(CTest)
 
