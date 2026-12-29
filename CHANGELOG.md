@@ -1,5 +1,17 @@
 # changelog
 
+## v0.3.13
+
+**transcriptions keep their beat.** with chords on, SheetSage2 sometimes loses
+or repeats a beat, which left a stray 3/4 or 1/4 bar in a 4/4 song and put
+every later note a beat off the recording. it happened in 11 of the 19
+recordings we tried. the score and its midi now get that beat back. half bars
+and marked meter changes stay as they were. acemusic.cpp transcribes with the
+same tool, so its remixes get this too.
+
+**rephrase a 6/8 score in 4/4.** it's the reverse of the 6/8 edit. both now
+ignore an opening pickup when they work out the tempo.
+
 ## v0.3.12
 
 **rephrase a score in 6/8.** the score editor can regroup a 4/4 score around
