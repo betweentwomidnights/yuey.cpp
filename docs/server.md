@@ -547,6 +547,16 @@ to false, and it is read only from a request that names the tokenizer itself.
 That way a client written for the first tokenizer works unchanged on a server
 started with `--semantic-tokenizer wannabe-v3`.
 
+### Slips in the bar count
+
+In `full` transcriptions SheetSage2 sometimes loses or repeats a beat: a
+downbeat comes one beat early or late with no change of meter. That used to
+write a 3/4 or 1/4 bar into a 4/4 song and leave every later note a beat off the
+recording. Now a bar one beat short is filled with a rest and a single leftover
+beat goes, in the score and its MIDI. Half bars may be real and marked meter
+changes are, so both stay. The returned `events` are as the model wrote them.
+Of 19 test recordings, 11 had at least one slip.
+
 ### The source splice
 
 With `splice_source: true`, `/continue` returns the caller's own audio up to the
