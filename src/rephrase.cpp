@@ -5,6 +5,7 @@
 #include <cmath>
 #include <limits>
 #include <locale>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -30,7 +31,7 @@ struct Change {
 constexpr Change to_6_8{"4/4", "6/8", whole, compound_bar, 12,
                         "use 4/4 or 3/4 bars, with an optional opening pickup"};
 constexpr Change to_4_4{"6/8", "4/4", compound_bar, whole, 16,
-                        "use 6/8 bars, with an optional opening pickup"};
+                        "use 6/8, 3/4 or 4/4 bars, with an optional opening pickup"};
 
 std::string join_lines(const std::vector<std::string>& lines) {
     std::string out;
@@ -198,6 +199,25 @@ Timing rephrase_times(const std::vector<Tick>& ends, const std::vector<Tick>& ev
     return timing;
 }
 
+// 3/4 becomes 4/4 at the same tempo by holding the last beat twice as long. Bars
+// of 4/4 among them stay as they are.
+Timing hold_times(const std::vector<Tick>& ends, const std::vector<Tick>& events, std::size_t pickup) {
+    Timing timing;
+    std::size_t bar = 0;
+    for (const auto tick : events) {
+        while (bar < ends.size() && tick >= ends[bar]) ++bar;
+        if (bar == ends.size()) {
+            timing[tick] = whole * bar;
+            break;
+        }
+        // A pickup sits at the end of a bar like the next one.
+        const Tick length = bar < pickup ? ends[1] - ends[0] : ends[bar] - (bar ? ends[bar - 1] : 0);
+        const Tick at = tick + length - ends[bar];
+        timing[tick] = whole * bar + (length == whole || at <= whole / 2 ? at : 2 * at - whole / 2);
+    }
+    return timing;
+}
+
 void rewrite_voice(const abc::Voice& voice, const Timing& timing, Tick unit, const Change& change,
                    std::vector<std::vector<std::string>>& music) {
     auto notes = voice.notes;
@@ -271,23 +291,35 @@ std::string rephrase(const std::string& score, const Change& change) {
     Tick begin = opening;
     auto meter_change = parsed.meters.begin();
     already = ends.size() > pickup;
-    bool fits = true;
+    bool fits = true, holds = change.to_bar == whole;
+    std::string misfit;  // the first bar this edit can't take
     for (std::size_t bar = pickup; bar < ends.size(); ++bar) {
         while (std::next(meter_change) != parsed.meters.end() && std::next(meter_change)->tick <= begin) ++meter_change;
         const auto name = std::to_string(meter_change->numerator) + "/" + std::to_string(meter_change->denominator);
         const Tick length = ends[bar] - begin;
         already = already && name == change.to;
         // A 3/4 bar is as long as a 6/8 one, but has no two beats to straighten.
-        fits = fits && (change.from_bar == whole ? length == whole || length == compound_bar : name == change.from);
+        const bool fit = change.from_bar == whole ? length == whole || length == compound_bar : name == change.from;
+        const bool hold = name == "3/4" || name == "4/4";
+        fits = fits && fit;
+        holds = holds && hold;
+        if (misfit.empty() && !fit && !(change.to_bar == whole && hold))
+            misfit = "bar " + std::to_string(bar + 1) + " is " + name + "; ";
         begin = ends[bar];
     }
     if (already) return score;
-    if (!fits) throw std::invalid_argument(change.accepts);
+    if (!fits && !holds) throw std::invalid_argument(misfit + change.accepts);
 
     const auto events = event_times(parsed);
     Timing timing;
     int slots = 2 * change.sixteenths;
-    for (; slots <= 16 * change.sixteenths; slots *= 2) {
+    if (holds) {
+        timing = hold_times(ends, events, pickup);
+        Tick step = whole / 16;
+        for (const auto& [from, to] : timing) step = std::gcd(step, to);
+        slots = static_cast<int>(whole / step);
+    }
+    for (; !holds && slots <= 16 * change.sixteenths; slots *= 2) {
         timing = rephrase_times(ends, events, slots, change);
         if (!timing.empty()) break;
     }
@@ -298,7 +330,7 @@ std::string rephrase(const std::string& score, const Change& change) {
         unit_ticks = whole / 16;
     lines[meter] = std::string("M:") + change.to;
     lines[unit] = "L:1/" + std::to_string(whole / unit_ticks);
-    double target_bpm = ends.size() > pickup
+    double target_bpm = holds ? bpm : ends.size() > pickup
         ? bpm * change.to_bar * (ends.size() - pickup) / (ends.back() - opening)
         : bpm * change.to_bar / change.from_bar;
     target_bpm = std::round(target_bpm);

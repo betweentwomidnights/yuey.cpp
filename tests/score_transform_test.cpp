@@ -111,10 +111,17 @@ int main() {
     assert(yue2::rephrase_abc_4_4(jig("=c12=d12|")).find("=c8=d8|") != std::string::npos);
     const auto led_back = yue2::rephrase_abc_4_4(pickup("6/8", "=e4|", "=e24|=A24|"));
     assert(led_back.find("Q:1/4=160\n") != std::string::npos && led_back.find("M:1/8") == std::string::npos);
-    // A waltz has no dotted-quarter beats to straighten.
-    auto waltz = jig("=c24|");
+    // 3/4 to 4/4 holds the last beat for two, at the same tempo. A pickup still
+    // leads into the first full bar.
+    auto waltz = jig("\"C\"=c8=d8\"G\"=e4=f4|");
     waltz.replace(waltz.find("M:6/8"), 5, "M:3/4");
-    assert(rejects([&] { return yue2::rephrase_abc_4_4(waltz); }));
+    const auto held = yue2::rephrase_abc_4_4(waltz);
+    assert(held.find("M:4/4\n") != std::string::npos && held.find("Q:1/4=90\n") != std::string::npos);
+    assert(held.find("\"C\"=c4=d4\"G\"=e4=f4|") != std::string::npos);
+    const auto led_waltz = yue2::rephrase_abc_4_4(pickup("3/4", "=e4|", "=e24|=A24|"));
+    assert(led_waltz.find("M:1/8") == std::string::npos && led_waltz.find("Q:1/4=120\n") != std::string::npos);
+    assert(led_waltz.find("z12=e4|") != std::string::npos && led_waltz.find("=e16|=A16|") != std::string::npos);
+    assert(rejects([&] { return yue2::rephrase_abc_4_4(score("C", "90", "M:5/4\n=c32=d8|", "M:5/4\nZ1|")); }));
 
     // Up a whole tone: E flat major becomes F major, and so do its chords.
     check(yue2::transpose_abc(source, 2), score("F", "100",
