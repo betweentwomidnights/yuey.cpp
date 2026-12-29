@@ -122,5 +122,73 @@ int main() {
     assert(odd_dropped.find("M:7/8") == std::string::npos);
     assert(odd_dropped.find("% intro") != std::string::npos);
     assert(tempo_line(odd_dropped) == "Q:1/4=120");
+
+    // A slip in the count: a downbeat one beat early or late, with no change of
+    // meter. The gaps are in steps, and pitches rise a semitone a bar from C4.
+    const auto song = [](const std::vector<int> & gaps, int numerator = 4) {
+        std::vector<yue2::ScoreEvent> bars;
+        std::int64_t at = 0;
+        for (std::size_t bar = 0; bar <= gaps.size(); ++bar) {
+            bars.push_back(downbeat(at, numerator, 4, 60 + static_cast<int>(bar)));
+            if (bar < gaps.size()) at += gaps[bar];
+        }
+        return yue2::serialize_sheetsage2_abc(bars, false);
+    };
+    const auto count = [](const std::string & text, const std::string & part) {
+        int found = 0;
+        for (auto at = text.find(part); at != std::string::npos; at = text.find(part, at + 1)) ++found;
+        return found;
+    };
+    const auto steady = song({16, 16, 16, 16, 16});
+    assert(count_bars(steady) == 6 && count(steady, "M:") == 1);
+    // One beat short: the bar is filled, and no note is lost.
+    const auto filled = song({16, 16, 12, 16, 16});
+    assert(filled == steady);
+    // One beat left over, as a bar of its own: it goes, with its note.
+    const auto trimmed = song({16, 16, 4, 16, 16});
+    assert(count_bars(trimmed) == 5 && count(trimmed, "M:") == 1);
+    assert(trimmed.find("=D4") == std::string::npos && trimmed.find("^D4") != std::string::npos);
+    // Or at the end of a longer bar.
+    assert(song({16, 20, 16, 16, 16}) == steady);
+    // Two slips, the second measured from where the first one left things.
+    assert(song({16, 12, 16, 12, 16}) == steady && song({16, 12, 16, 20, 16}) == steady);
+    // Half a bar stays as the tracker wrote it.
+    assert(song({16, 16, 8, 16, 16}).find("M:2/4") != std::string::npos);
+    // In 3/4, two beats are one short.
+    assert(song({12, 8, 12, 12}, 3) == song({12, 12, 12, 12}, 3));
+    // A meter change the tracker marks is music.
+    std::vector<yue2::ScoreEvent> marked;
+    const int meters[] = {4, 4, 3, 4, 4};
+    std::int64_t at = 0;
+    for (int bar = 0; bar < 5; ++bar) {
+        marked.push_back(downbeat(at, meters[bar], 4, 60 + bar));
+        at += 4 * meters[bar];
+    }
+    assert(yue2::serialize_sheetsage2_abc(marked, false).find("M:3/4") != std::string::npos);
+    // A note held into the beat that goes keeps its length on the other side,
+    // and a chord named there moves to the next bar unless that has its own.
+    std::vector<yue2::ScoreEvent> held{downbeat(0, 4, 4, 60), downbeat(16, 4, 4, 62), downbeat(36, 4, 4, 64),
+                                       downbeat(52, 4, 4, 65)};
+    held[1].notes[0].duration_steps = 24;
+    held[2].notes.clear();
+    held[2].chord.clear();
+    auto label = held[2];
+    label.subbeat = label.source_subbeat = 32;
+    label.eighth_position = 8;
+    label.has_timestamp = false;
+    label.chord = "F";
+    held.insert(held.begin() + 2, label);
+    const auto sustained = yue2::serialize_sheetsage2_abc(held, false);
+    assert(sustained.find("\"C\"z16|\"C\"z16|\"F\"z16|") != std::string::npos);
+    assert(sustained.find("=C4z12|=D16-|=D4z12|=F4z12|") != std::string::npos);
+    // The MIDI is written from the same bars.
+    std::vector<yue2::ScoreEvent> plain, slipped;
+    for (int bar = 0; bar < 5; ++bar) {
+        plain.push_back(downbeat(16 * bar, 4, 4, 60 + bar));
+        slipped.push_back(downbeat(16 * bar - (bar > 2 ? 4 : 0), 4, 4, 60 + bar));
+    }
+    // Equal times too, so only the count differs.
+    for (int bar = 0; bar < 5; ++bar) slipped[bar].time_seconds = plain[bar].time_seconds;
+    assert(yue2::serialize_sheetsage2_midi(slipped) == yue2::serialize_sheetsage2_midi(plain));
     return 0;
 }

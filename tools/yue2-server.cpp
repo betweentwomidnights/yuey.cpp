@@ -685,7 +685,7 @@ const std::string kAudioFormatsJson =
 // buttons this server can apply.
 const std::string kScoreTransformsJson =
     "\"score_transforms\":[\"half_time\",\"double_time\",\"transpose\","
-    "\"melody_to_instrument\",\"swap_lanes\",\"drop_chords\"]";
+    "\"melody_to_instrument\",\"swap_lanes\",\"drop_chords\",\"rephrase_6_8\",\"rephrase_4_4\"]";
 
 HttpResponse failure(int status, const std::string & message) {
     return yue2::server::json_response(
@@ -1703,10 +1703,14 @@ private:
             result = yue2::swap_abc_lanes(abc);
         } else if (op == "drop_chords") {
             result = yue2::drop_abc_chords(abc);
+        } else if (op == "rephrase_6_8") {
+            result = yue2::rephrase_abc_6_8(abc);
+        } else if (op == "rephrase_4_4") {
+            result = yue2::rephrase_abc_4_4(abc);
         } else {
             throw std::invalid_argument(
                 "op must be half_time, double_time, transpose, melody_to_instrument, "
-                "swap_lanes, or drop_chords");
+                "swap_lanes, drop_chords, rephrase_6_8, or rephrase_4_4");
         }
         const auto score = yue2::inspect_abc_score(result);
         return yue2::server::json_response(

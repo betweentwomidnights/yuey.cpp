@@ -547,6 +547,16 @@ to false, and it is read only from a request that names the tokenizer itself.
 That way a client written for the first tokenizer works unchanged on a server
 started with `--semantic-tokenizer wannabe-v3`.
 
+### Slips in the bar count
+
+In `full` transcriptions SheetSage2 sometimes loses or repeats a beat: a
+downbeat comes one beat early or late with no change of meter. That used to
+write a 3/4 or 1/4 bar into a 4/4 song and leave every later note a beat off the
+recording. Now a bar one beat short is filled with a rest and a single leftover
+beat goes, in the score and its MIDI. Half bars may be real and marked meter
+changes are, so both stay. The returned `events` are as the model wrote them.
+Of 19 test recordings, 11 had at least one slip.
+
 ### The source splice
 
 With `splice_source: true`, `/continue` returns the caller's own audio up to the
@@ -709,6 +719,8 @@ no model, and it works while a render is running.
 | `melody_to_instrument` | The instrumental melody transfer: Vocal notes move into Ins, and Vocal keeps its chords over rests. |
 | `swap_lanes` | Exchanges the two lanes' notes, so the instrument part is sung and the melody played. Chord symbols stay on Vocal. |
 | `drop_chords` | Removes every chord symbol and leaves notes and rests where they were, so the model harmonises the melody itself. On a score with no melody it has little to go on: a chordless scaffold comes back as drums over one chord. |
+| `rephrase_6_8` | Regroups a two-voice 4/4 score around two dotted-quarter beats per bar. It preserves pitches, chord symbols and ties, and adjusts tempo to keep the duration close to the original. YuE2 rounds the result to a whole BPM. The tempo comes from the full bars, so a pickup doesn't change it; the pickup fills out to a bar with rests. A score already in 6/8 comes back unchanged. |
+| `rephrase_4_4` | The reverse: a 6/8 score comes back in 4/4, with each dotted-quarter beat spread over two quarter notes and the tempo raised to keep the duration. A score already in 4/4 comes back unchanged. |
 
 A successful response is `{success, op, changed, bars, bpm, abc}`, plus `note`
 when the edit had to round. A score the edit leaves alone comes back exactly as
@@ -716,8 +728,8 @@ it went in, with `changed:false`; otherwise only bars that change are
 rewritten, and rewritten notes carry explicit accidentals. Every result is
 checked to render before it is returned. A score outside the native dialect,
 or an edit that cannot apply, is a `400` naming the reason, and so is a score
-over 1 MB (a 900-second song is tens of KB). The edits run in linear time: a
-565 KB single-section score, 17,000 bars, takes about 0.1 s for any op.
+over 1 MB (a 900-second song is tens of KB). The meter edit accepts up to
+4,096 bars.
 
 Notes are read the way upstream YuE2's ABC tools read the dialect, and the
 MIDI export reads them the same way. An accidental lasts to the barline and

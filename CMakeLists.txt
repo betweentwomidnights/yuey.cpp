@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(yue2_cpp VERSION 0.3.11 LANGUAGES C CXX)
+project(yue2_cpp VERSION 0.3.12 LANGUAGES C CXX)
 
 include(CTest)
 
@@ -85,6 +85,7 @@ add_library(yue2 STATIC
     src/runtime_info.cpp
     src/score_midi.cpp
     src/score_transform.cpp
+    src/rephrase.cpp
     src/sheetsage2_tokens.cpp
     src/tokenizer.cpp
     src/transcription.cpp

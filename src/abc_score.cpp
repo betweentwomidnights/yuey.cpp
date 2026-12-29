@@ -144,7 +144,7 @@ std::uint64_t Parsed::unit_ticks() const {
     return kWholeTicks / unit_denominator;
 }
 
-Parsed parse(const std::string & abc) {
+Parsed parse(const std::string & abc, std::size_t max_bars) {
     Parsed result;
     const auto lines = split_lines(abc);
     result.line_segments.resize(lines.size());
@@ -152,18 +152,19 @@ Parsed parse(const std::string & abc) {
     std::string key = "C";
     for (const auto & raw : lines) {
         const auto line = trim(raw);
-        if (line == "V: Vocal") break;
+        if (line == "V: Vocal" || line == "V: Ins") break;
         if (line.rfind("M:", 0) == 0) {
             const auto slash = line.find('/');
             if (slash == std::string::npos) throw std::invalid_argument("invalid ABC M field");
-            numerator = positive(line.substr(2, slash - 2));
-            denominator = positive(line.substr(slash + 1));
+            numerator = positive(trim(line.substr(2, slash - 2)));
+            denominator = positive(trim(line.substr(slash + 1)));
         } else if (line.rfind("L:1/", 0) == 0) {
             result.unit_denominator = positive(line.substr(4));
         } else if (line.rfind("K:", 0) == 0) {
             key = trim(line.substr(2));
         }
     }
+    result.meters.push_back({0, numerator, denominator});
 
     struct State {
         std::uint64_t tick = 0;
@@ -171,6 +172,7 @@ Parsed parse(const std::string & abc) {
         std::string key;
         std::optional<std::size_t> tied;
         int tied_written = 0;
+        std::size_t bars = 0;
     };
     std::array<State, 2> state;
     for (auto & s : state) { s.numerator = numerator; s.denominator = denominator; s.key = key; }
@@ -194,8 +196,9 @@ Parsed parse(const std::string & abc) {
         if (line.rfind("M:", 0) == 0) {
             const auto slash = line.find('/');
             if (slash == std::string::npos) throw std::invalid_argument("invalid ABC M field");
-            s.numerator = positive(line.substr(2, slash - 2));
-            s.denominator = positive(line.substr(slash + 1));
+            s.numerator = positive(trim(line.substr(2, slash - 2)));
+            s.denominator = positive(trim(line.substr(slash + 1)));
+            if (active == 0) result.meters.push_back({s.tick, s.numerator, s.denominator});
             continue;
         }
         if (line.rfind("K:", 0) == 0) { s.key = trim(line.substr(2)); continue; }
@@ -299,11 +302,13 @@ Parsed parse(const std::string & abc) {
                 }
                 if (symbol == 'Z') {
                     if (s.tied) throw std::invalid_argument("ABC tie is not followed by its note");
-                    std::uint64_t count = 0;
-                    while (offset < bar.size() && std::isdigit(static_cast<unsigned char>(bar[offset]))) {
-                        count = count * 10 + static_cast<unsigned>(bar[offset++] - '0');
-                    }
-                    if (count == 0) count = 1;
+                    const auto first_digit = offset;
+                    while (offset < bar.size() && std::isdigit(static_cast<unsigned char>(bar[offset]))) ++offset;
+                    const auto count = offset == first_digit ? 1ULL :
+                        std::max(1ULL, std::stoull(bar.substr(first_digit, offset - first_digit)));
+                    if (max_bars && count > max_bars - s.bars)
+                        throw std::invalid_argument("score has too many bars");
+                    s.bars += static_cast<std::size_t>(count);
                     for (std::uint64_t i = 0; i < count; ++i) {
                         s.tick += bar_length(s);
                         segment.bar_ends.push_back(s.tick);
@@ -317,6 +322,9 @@ Parsed parse(const std::string & abc) {
                 if (s.tick - segment.begin != bar_length(s)) {
                     throw std::invalid_argument("ABC bar does not fill its meter");
                 }
+                if (max_bars && s.bars == max_bars)
+                    throw std::invalid_argument("score has too many bars");
+                ++s.bars;
                 segment.bar_ends.push_back(s.tick);
             }
             segment.end = s.tick;
@@ -352,7 +360,7 @@ std::string spell(int pitch, const std::string & key) {
 }
 
 std::string write_bars(const Segment & segment, const std::vector<Span> & notes,
-                       std::uint64_t unit_ticks, const std::string & key) {
+                       std::uint64_t unit_ticks, const std::string & key, std::uint64_t beat_ticks) {
     std::string out;
     std::uint64_t bar_begin = segment.begin;
     for (std::size_t b = 0; b < segment.bar_ends.size(); ++b) {
@@ -376,6 +384,7 @@ std::string write_bars(const Segment & segment, const std::vector<Span> & notes,
 
         for (std::size_t i = 0; i + 1 < cuts.size(); ++i) {
             const auto from = cuts[i], to = cuts[i + 1];
+            if (beat_ticks && from > bar_begin && (from - bar_begin) % beat_ticks == 0) out += ' ';
             for (const auto * mark : marks) if (mark->tick == from) out += mark->text;
             const Span * note = nullptr;
             for (auto n = first; n < notes.size() && notes[n].begin < to; ++n) {

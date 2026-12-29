@@ -727,6 +727,68 @@ std::vector<ScoreEvent> drop_leading_pickup(const std::vector<ScoreEvent> & even
     return result;
 }
 
+// Puts back the beat SheetSage2 loses or repeats. In full transcriptions its
+// count sometimes slips: a downbeat comes one beat early or late with no change
+// of meter, which writes a 3/4 or 1/4 bar into a 4/4 song and leaves every later
+// note a beat off the recording. A bar one beat short gets a beat of rest at its
+// end, and a beat left over goes. A half bar may be real and a marked meter
+// change is, so both stay. Event times are untouched.
+std::vector<ScoreEvent> even_out_slips(std::vector<ScoreEvent> events) {
+    constexpr std::int64_t beat = 4;  // steps, a quarter of the meter's beat each
+    const auto downbeats = detect_downbeats(events, 4, 4);
+    if (downbeats.empty()) return events;
+    std::int64_t moved = 0;  // by the slips already put right
+    for (auto here = downbeats.begin(), next = std::next(here); next != downbeats.end(); here = next++) {
+        if (here->second != next->second) continue;
+        const auto bar = here->second.first * beat;
+        const auto extra = (next->first - here->first) % bar;
+        const auto at = next->first + moved;
+        if (bar > beat && extra == beat) {
+            const auto cut = at - beat;
+            std::vector<ScoreEvent> kept;
+            kept.reserve(events.size());
+            for (auto & event : events) {
+                for (auto & note : event.notes) {
+                    const auto end = event.subbeat + note.duration_steps;
+                    if (event.subbeat < cut && end > cut) {
+                        note.duration_steps = static_cast<std::int32_t>(std::max(cut, end - beat) - event.subbeat);
+                    }
+                }
+                if (event.subbeat >= at) {
+                    event.subbeat -= beat;
+                    event.source_subbeat -= beat;
+                } else if (event.subbeat >= cut) {
+                    // Only what it says about the music still holds.
+                    event.source_subbeat -= event.subbeat - cut;
+                    event.subbeat = cut;
+                    event.notes.clear();
+                    event.has_timestamp = false;
+                    event.meter_numerator = 0;
+                    event.meter_denominator = 0;
+                    event.eighth_position = -1;
+                    if (event.key.empty() && event.chord.empty() && event.structure.empty()) continue;
+                }
+                kept.push_back(std::move(event));
+            }
+            events = std::move(kept);
+            moved -= beat;
+        } else if (extra > 0 && extra == bar - beat) {
+            for (auto & event : events) {
+                if (event.subbeat < at) continue;
+                event.subbeat += beat;
+                event.source_subbeat += beat;
+            }
+            moved += beat;
+        }
+    }
+    return events;
+}
+
+// The events as the score and its MIDI write them.
+std::vector<ScoreEvent> score_events(const std::vector<ScoreEvent> & events, Pickup pickup) {
+    return even_out_slips(pickup == Pickup::drop ? drop_leading_pickup(events) : events);
+}
+
 // The meter denominator that covers the most of the score. A step is a
 // quarter of the meter's beat, so turning seconds per step into a quarter-note
 // tempo needs the denominator of the bars the timing comes from: the body of
@@ -1293,7 +1355,7 @@ std::string serialize_sheetsage2_abc(
     const std::vector<ScoreEvent> & events,
     bool melody_only,
     Pickup pickup) {
-    return make_abc(pickup == Pickup::drop ? drop_leading_pickup(events) : events, melody_only);
+    return make_abc(score_events(events, pickup), melody_only);
 }
 
 std::vector<std::uint8_t> serialize_sheetsage2_midi(
@@ -1301,8 +1363,7 @@ std::vector<std::uint8_t> serialize_sheetsage2_midi(
     bool melody_only,
     double duration_seconds,
     Pickup pickup) {
-    return make_midis(pickup == Pickup::drop ? drop_leading_pickup(events) : events,
-                      melody_only, duration_seconds).transcription;
+    return make_midis(score_events(events, pickup), melody_only, duration_seconds).transcription;
 }
 
 TranscriptionMidiExports serialize_sheetsage2_midis(
@@ -1310,8 +1371,7 @@ TranscriptionMidiExports serialize_sheetsage2_midis(
     bool melody_only,
     double duration_seconds,
     Pickup pickup) {
-    return make_midis(pickup == Pickup::drop ? drop_leading_pickup(events) : events,
-                      melody_only, duration_seconds);
+    return make_midis(score_events(events, pickup), melody_only, duration_seconds);
 }
 
 std::vector<TranscriptionWindow> make_transcription_window_plan(
