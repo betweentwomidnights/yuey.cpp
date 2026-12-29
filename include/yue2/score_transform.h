@@ -22,7 +22,8 @@ std::string scale_abc_tempo(const std::string & abc, double factor);
 std::string transpose_abc(const std::string & abc, int semitones);
 
 // Rephrase an aligned 4/4 score in 6/8, or a 6/8 one in 4/4, over about the
-// same length. Rounds to the score dialect's whole BPM.
+// same length. 3/4 becomes 4/4 at the same tempo, by holding the last beat twice
+// as long. Rounds to the score dialect's whole BPM.
 std::string rephrase_abc_6_8(const std::string & abc);
 std::string rephrase_abc_4_4(const std::string & abc);
 
