@@ -73,6 +73,49 @@ int main() {
     assert(rejects([&] { return yue2::rephrase_abc_6_8(odd); }));
     assert(rejects([&] { return yue2::rephrase_abc_6_8(score("C", "120", "Z4097|", "Z4097|")); }));
 
+    // A pickup fills out to a bar with rests. The full bars set the tempo, so
+    // they last as long as they did, however short the score is.
+    const auto pickup = [](const std::string & meter, const std::string & vocal, const std::string & bars) {
+        auto text = score("Am", "120", vocal + "\nM:" + meter + "\n" + bars, "z4|\nM:" + meter + "\nZ2|");
+        return text.replace(text.find("M:4/4"), 5, "M:1/8");
+    };
+    const auto led = yue2::rephrase_abc_6_8(pickup("4/4", "=e4-|", "=e16=c16|=A32|"));
+    assert(led.find("Q:1/4=90\n") != std::string::npos && led.find("M:6/8\n") != std::string::npos);
+    assert(led.find("M:1/8") == std::string::npos && led.find("M:4/4") == std::string::npos);
+    assert(yue2::rephrase_abc_6_8(led) == led);
+
+    // 6/8 to 4/4 spreads each dotted quarter over two quarters. The usual
+    // rhythms come back as they were, chords and ties included.
+    const std::string rhythms[][2] = {
+        {"\"Cm\"=c8=d8\"Fm\"=f8=g8|", "\"Cm\"=c4=d4\"Fm\"=f4=g4|"},
+        {"=c16=d16|", "=c8=d8|"},
+        {"=c4=d4=e4=f4=g4=a4=b4=c'4|", "=c2=d2=e2=f2=g2=a2=b2=c'2|"},
+        {"=c4=d4=e8=f16|", "=c2=d2=e4=f8|"},
+        {"=c8=d8=e16-|=e16=c16|", "=c4=d4=e8-|=e8=c8|"},
+    };
+    for (const auto & rhythm : rhythms) {
+        const auto straight = score("Cm", "120", rhythm[0], rhythm[0].find("-|") == std::string::npos ? "Z1|" : "Z2|");
+        const auto there = yue2::rephrase_abc_6_8(straight);
+        const auto back = yue2::rephrase_abc_4_4(there);
+        assert(there.find("Q:1/4=90\n") != std::string::npos);
+        assert(back.find("M:4/4\n") != std::string::npos && back.find("Q:1/4=120\n") != std::string::npos);
+        assert(back.find("L:1/16\n") != std::string::npos && back.find("\n" + rhythm[1] + "\n") != std::string::npos);
+        assert(yue2::rephrase_abc_6_8(back) == there);
+        assert(yue2::rephrase_abc_4_4(back) == back && yue2::rephrase_abc_4_4(straight) == straight);
+    }
+    const auto jig = [](const std::string & bars) {
+        auto text = score("C", "90", bars, "Z1|");
+        return text.replace(text.find("M:4/4"), 5, "M:6/8");
+    };
+    assert(yue2::rephrase_abc_4_4(jig("=c8=d4=e4=f8|")).find("=c4=d4=e2=f6|") != std::string::npos);
+    assert(yue2::rephrase_abc_4_4(jig("=c12=d12|")).find("=c8=d8|") != std::string::npos);
+    const auto led_back = yue2::rephrase_abc_4_4(pickup("6/8", "=e4|", "=e24|=A24|"));
+    assert(led_back.find("Q:1/4=160\n") != std::string::npos && led_back.find("M:1/8") == std::string::npos);
+    // A waltz has no dotted-quarter beats to straighten.
+    auto waltz = jig("=c24|");
+    waltz.replace(waltz.find("M:6/8"), 5, "M:3/4");
+    assert(rejects([&] { return yue2::rephrase_abc_4_4(waltz); }));
+
     // Up a whole tone: E flat major becomes F major, and so do its chords.
     check(yue2::transpose_abc(source, 2), score("F", "100",
         "\"F\"=f8=g8=a16-|\"Dm\"=a16z16|",

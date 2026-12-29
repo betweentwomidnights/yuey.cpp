@@ -709,7 +709,8 @@ no model, and it works while a render is running.
 | `melody_to_instrument` | The instrumental melody transfer: Vocal notes move into Ins, and Vocal keeps its chords over rests. |
 | `swap_lanes` | Exchanges the two lanes' notes, so the instrument part is sung and the melody played. Chord symbols stay on Vocal. |
 | `drop_chords` | Removes every chord symbol and leaves notes and rests where they were, so the model harmonises the melody itself. On a score with no melody it has little to go on: a chordless scaffold comes back as drums over one chord. |
-| `rephrase_6_8` | Regroups a two-voice 4/4 score around two dotted-quarter beats per bar. It preserves pitches, chord symbols and ties, and adjusts tempo to keep the duration close to the original. YuE2 rounds the result to a whole BPM. A score already in 6/8 comes back unchanged. |
+| `rephrase_6_8` | Regroups a two-voice 4/4 score around two dotted-quarter beats per bar. It preserves pitches, chord symbols and ties, and adjusts tempo to keep the duration close to the original. YuE2 rounds the result to a whole BPM. The tempo comes from the full bars, so a pickup doesn't change it; the pickup fills out to a bar with rests. A score already in 6/8 comes back unchanged. |
+| `rephrase_4_4` | The reverse: a 6/8 score comes back in 4/4, with each dotted-quarter beat spread over two quarter notes and the tempo raised to keep the duration. A score already in 4/4 comes back unchanged. |
 
 A successful response is `{success, op, changed, bars, bpm, abc}`, plus `note`
 when the edit had to round. A score the edit leaves alone comes back exactly as

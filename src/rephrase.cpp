@@ -19,6 +19,19 @@ constexpr Tick whole = abc::kWholeTicks;
 constexpr Tick compound_bar = whole * 3 / 4;
 constexpr std::size_t max_bars = 4096;
 
+// One rephrasing: full bars of `from` become bars of `to`, two beats in each.
+struct Change {
+    const char* from;
+    const char* to;
+    Tick from_bar, to_bar;
+    int sixteenths;       // in a `to` bar
+    const char* accepts;  // what to say about any other bar
+};
+constexpr Change to_6_8{"4/4", "6/8", whole, compound_bar, 12,
+                        "use 4/4 or 3/4 bars, with an optional opening pickup"};
+constexpr Change to_4_4{"6/8", "4/4", compound_bar, whole, 16,
+                        "use 6/8 bars, with an optional opening pickup"};
+
 std::string join_lines(const std::vector<std::string>& lines) {
     std::string out;
     for (std::size_t i = 0; i < lines.size(); ++i) {
@@ -83,11 +96,40 @@ std::array<int, 5> beat_shape(const std::vector<Tick>& offsets, Tick begin) {
     return {0, 2, 3, 5, 6};
 }
 
+// The other way, a dotted-quarter beat came from one of those three shapes. Use
+// the one that puts the most edges on eighths, so rephrasing there and back
+// returns the usual rhythms. Gives the edge's place in sixteenths of a half note.
+double straight_position(const std::vector<Tick>& offsets, Tick begin, Tick offset) {
+    constexpr std::array<std::array<int, 5>, 3> shapes{{{0, 2, 4, 5, 6}, {0, 2, 3, 5, 6}, {0, 1, 2, 4, 6}}};
+    const auto eighths = [&](const std::array<int, 5>& shape, Tick at) {
+        const double sixteenths = double(at - begin) / (whole / 16);
+        std::size_t i = 0;
+        while (i < 3 && sixteenths >= shape[i + 1]) ++i;
+        return i + (sixteenths - shape[i]) / (shape[i + 1] - shape[i]);
+    };
+    const auto* best = &shapes[0];
+    double best_cost = std::numeric_limits<double>::infinity();
+    for (const auto& shape : shapes) {
+        double cost = 0;
+        for (const auto at : offsets) {
+            if (at <= begin || at >= begin + compound_bar / 2) continue;
+            const double place = eighths(shape, at);
+            cost += std::abs(place - std::round(place));
+        }
+        if (cost + 1e-9 < best_cost) {
+            best_cost = cost;
+            best = &shape;
+        }
+    }
+    return 2 * eighths(*best, offset);
+}
+
 // Find the nearest ordered positions jointly for both voices. Strict ordering
 // preserves short notes and rests even when several edges want the same slot.
-std::vector<int> place_bar(const std::vector<Tick>& offsets, Tick length, int slots) {
+std::vector<int> place_bar(const std::vector<Tick>& offsets, Tick length, int slots, const Change& change) {
+    const bool full = length == change.from_bar;
     const int first_slot = length < compound_bar
-        ? slots - std::max(1, static_cast<int>(std::lround(slots * double(length) / whole)))
+        ? slots - std::max(1, static_cast<int>(std::lround(slots * double(length) / change.from_bar)))
         : 0;
     const auto infinity = std::numeric_limits<double>::infinity();
     std::vector<double> previous(slots + 1, infinity);
@@ -97,7 +139,10 @@ std::vector<int> place_bar(const std::vector<Tick>& offsets, Tick length, int sl
     for (std::size_t i = 1; i < offsets.size(); ++i) {
         const auto offset = offsets[i];
         double ideal = first_slot + (slots - first_slot) * (double(offset) / length);
-        if (length == whole && offset < length) {
+        if (full && offset < length && change.from_bar == compound_bar) {
+            const int beat = offset < length / 2 ? 0 : 1;
+            ideal = slots * (8 * beat + straight_position(offsets, beat * (length / 2), offset)) / 16;
+        } else if (full && offset < length) {
             const auto eighth = offset / (whole / 8);
             const auto& shape = shapes[eighth / 4];
             const auto index = eighth % 4;
@@ -106,14 +151,14 @@ std::vector<int> place_bar(const std::vector<Tick>& offsets, Tick length, int sl
                 (shape[index + 1] - shape[index]) * fraction;
             ideal = slots * sixteenths / 12;
         }
-        const int anchor = offset == length ? slots : length == whole && offset == whole / 2 ? slots / 2 : -1;
+        const int anchor = offset == length ? slots : full && offset == length / 2 ? slots / 2 : -1;
         std::vector<double> cost(slots + 1, infinity);
         int best = 0;
         for (int slot = 1; slot <= slots; ++slot) {
             if (previous[slot - 1] < previous[best]) best = slot - 1;
             if (!std::isfinite(previous[best]) || (anchor >= 0 && slot != anchor)) continue;
-            const double distance = 12 * (slot - ideal) / slots;
-            const double off_sixteenth = slot % (slots / 12) ? 0.28 : 0;
+            const double distance = change.sixteenths * (slot - ideal) / slots;
+            const double off_sixteenth = slot % (slots / change.sixteenths) ? 0.28 : 0;
             cost[slot] = previous[best] + distance * distance + off_sixteenth;
             parent[i][slot] = best;
         }
@@ -127,7 +172,8 @@ std::vector<int> place_bar(const std::vector<Tick>& offsets, Tick length, int sl
     return positions;
 }
 
-Timing rephrase_times(const std::vector<Tick>& ends, const std::vector<Tick>& events, int slots) {
+Timing rephrase_times(const std::vector<Tick>& ends, const std::vector<Tick>& events, int slots,
+                      const Change& change) {
     Timing timing;
     auto event = events.begin();
     Tick begin = 0;
@@ -139,20 +185,20 @@ Timing rephrase_times(const std::vector<Tick>& ends, const std::vector<Tick>& ev
             if (*event > begin) offsets.push_back(*event - begin);
             ++event;
         }
-        if (length == whole)
+        if (length == change.from_bar)
             offsets.insert(std::lower_bound(offsets.begin(), offsets.end(), length / 2), length / 2);
         offsets.erase(std::unique(offsets.begin(), offsets.end()), offsets.end());
         offsets.push_back(length);
-        auto positions = place_bar(offsets, length, slots);
+        auto positions = place_bar(offsets, length, slots, change);
         if (positions.empty()) return {};
         for (std::size_t i = 0; i < offsets.size(); ++i)
-            timing[begin + offsets[i]] = bar * compound_bar + positions[i] * (compound_bar / slots);
+            timing[begin + offsets[i]] = bar * change.to_bar + positions[i] * (change.to_bar / slots);
         begin = end;
     }
     return timing;
 }
 
-void rewrite_voice(const abc::Voice& voice, const Timing& timing, Tick unit,
+void rewrite_voice(const abc::Voice& voice, const Timing& timing, Tick unit, const Change& change,
                    std::vector<std::vector<std::string>>& music) {
     auto notes = voice.notes;
     for (auto& note : notes) {
@@ -163,30 +209,29 @@ void rewrite_voice(const abc::Voice& voice, const Timing& timing, Tick unit,
     for (auto segment : voice.segments) {
         segment.begin = end;
         for (auto& bar_end : segment.bar_ends) {
-            end += compound_bar;
+            end += change.to_bar;
             bar_end = end;
         }
         segment.end = end;
         for (auto& mark : segment.marks) mark.tick = timing.at(mark.tick);
         auto& text = music[segment.line][segment.index];
-        text = abc::write_bars(segment, notes, unit, segment.key, compound_bar / 2);
+        text = abc::write_bars(segment, notes, unit, segment.key,
+                               change.to_bar == compound_bar ? compound_bar / 2 : 0);
         for (const auto& mark : segment.marks)
             if (mark.tick == segment.end) text += mark.text;
     }
 }
 
-} // namespace
-
-std::string rephrase_abc_6_8(const std::string& score) {
+std::string rephrase(const std::string& score, const Change& change) {
     auto lines = abc::split_lines(score);
     std::size_t meter = lines.size(), unit = lines.size(), tempo = lines.size();
     std::vector<std::size_t> body_meters;
-    bool in_body = false, all_compound = true;
+    bool in_body = false, already = true;
     for (std::size_t i = 0; i < lines.size(); ++i) {
         const auto line = abc::trim(lines[i]);
         in_body = in_body || line == "V: Vocal" || line == "V: Ins";
         if (line.rfind("M:", 0) == 0) {
-            all_compound = all_compound && abc::trim(line.substr(2)) == "6/8";
+            already = already && abc::trim(line.substr(2)) == change.to;
             if (in_body) body_meters.push_back(i);
             else if (meter == lines.size()) meter = i;
             else throw std::invalid_argument("use one M: header before the voice blocks");
@@ -206,48 +251,63 @@ std::string rephrase_abc_6_8(const std::string& score) {
     try {
         parsed = abc::parse(score, max_bars);
     } catch (const std::invalid_argument& error) {
-        // A common first attempt changes only the header, leaving 4/4 bars.
+        // A common first attempt changes only the header, leaving the bars as they were.
         // Accept the correction only when the entire score parses under it.
-        if (abc::trim(abc::trim(lines[meter]).substr(2)) != "6/8" ||
+        if (abc::trim(abc::trim(lines[meter]).substr(2)) != change.to ||
             std::string_view(error.what()) != "ABC bar does not fill its meter") throw;
-        lines[meter] = "M:4/4";
+        lines[meter] = std::string("M:") + change.from;
         parsed = abc::parse(join_lines(lines), max_bars);
         repaired = true;
     }
-    if (all_compound && !repaired) return score;
+    if (already && !repaired) return score;
 
     const auto ends = bar_ends(parsed.voices[0]);
     if (ends != bar_ends(parsed.voices[1]))
         throw std::invalid_argument("align the Vocal and Ins barlines before rephrasing");
-    Tick begin = 0;
-    for (const auto end : ends) {
-        const Tick length = end - begin;
-        if (length != whole && length != compound_bar && !(begin == 0 && length < compound_bar))
-            throw std::invalid_argument("use 4/4 or 3/4 bars, with an optional opening pickup");
-        begin = end;
+    // An opening bar shorter than any full one is a pickup. It fills out to a
+    // bar with rests, and says nothing about the tempo.
+    const std::size_t pickup = ends[0] < compound_bar ? 1 : 0;
+    const Tick opening = pickup ? ends[0] : 0;
+    Tick begin = opening;
+    auto meter_change = parsed.meters.begin();
+    already = ends.size() > pickup;
+    bool fits = true;
+    for (std::size_t bar = pickup; bar < ends.size(); ++bar) {
+        while (std::next(meter_change) != parsed.meters.end() && std::next(meter_change)->tick <= begin) ++meter_change;
+        const auto name = std::to_string(meter_change->numerator) + "/" + std::to_string(meter_change->denominator);
+        const Tick length = ends[bar] - begin;
+        already = already && name == change.to;
+        // A 3/4 bar is as long as a 6/8 one, but has no two beats to straighten.
+        fits = fits && (change.from_bar == whole ? length == whole || length == compound_bar : name == change.from);
+        begin = ends[bar];
     }
+    if (already) return score;
+    if (!fits) throw std::invalid_argument(change.accepts);
 
     const auto events = event_times(parsed);
     Timing timing;
-    int slots = 24;
-    for (; slots <= 192; slots *= 2) {
-        timing = rephrase_times(ends, events, slots);
+    int slots = 2 * change.sixteenths;
+    for (; slots <= 16 * change.sixteenths; slots *= 2) {
+        timing = rephrase_times(ends, events, slots, change);
         if (!timing.empty()) break;
     }
     if (timing.empty()) throw std::invalid_argument("too many separate note or chord edges in one bar");
 
-    Tick unit_ticks = compound_bar / slots;
+    Tick unit_ticks = change.to_bar / slots;
     if (std::all_of(timing.begin(), timing.end(), [](const auto& entry) { return entry.second % (whole / 16) == 0; }))
         unit_ticks = whole / 16;
-    lines[meter] = "M:6/8";
+    lines[meter] = std::string("M:") + change.to;
     lines[unit] = "L:1/" + std::to_string(whole / unit_ticks);
-    const double target_bpm = std::round(bpm * compound_bar * ends.size() / ends.back());
+    double target_bpm = ends.size() > pickup
+        ? bpm * change.to_bar * (ends.size() - pickup) / (ends.back() - opening)
+        : bpm * change.to_bar / change.from_bar;
+    target_bpm = std::round(target_bpm);
     if (!std::isfinite(target_bpm) || target_bpm < 4 || target_bpm > 1000)
         throw std::invalid_argument("the rephrased tempo is out of range");
     lines[tempo] = "Q:1/4=" + std::to_string(static_cast<int>(target_bpm));
 
     auto music = parsed.line_segments;
-    for (const auto& voice : parsed.voices) rewrite_voice(voice, timing, unit_ticks, music);
+    for (const auto& voice : parsed.voices) rewrite_voice(voice, timing, unit_ticks, change, music);
     std::vector<std::string> output_lines;
     for (std::size_t i = 0; i < lines.size(); ++i) {
         if (std::binary_search(body_meters.begin(), body_meters.end(), i)) continue;
@@ -261,5 +321,10 @@ std::string rephrase_abc_6_8(const std::string& score) {
     (void)abc::parse(output, max_bars);
     return output;
 }
+
+} // namespace
+
+std::string rephrase_abc_6_8(const std::string& score) { return rephrase(score, to_6_8); }
+std::string rephrase_abc_4_4(const std::string& score) { return rephrase(score, to_4_4); }
 
 } // namespace yue2

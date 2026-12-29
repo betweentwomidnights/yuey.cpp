@@ -164,6 +164,7 @@ Parsed parse(const std::string & abc, std::size_t max_bars) {
             key = trim(line.substr(2));
         }
     }
+    result.meters.push_back({0, numerator, denominator});
 
     struct State {
         std::uint64_t tick = 0;
@@ -197,6 +198,7 @@ Parsed parse(const std::string & abc, std::size_t max_bars) {
             if (slash == std::string::npos) throw std::invalid_argument("invalid ABC M field");
             s.numerator = positive(trim(line.substr(2, slash - 2)));
             s.denominator = positive(trim(line.substr(slash + 1)));
+            if (active == 0) result.meters.push_back({s.tick, s.numerator, s.denominator});
             continue;
         }
         if (line.rfind("K:", 0) == 0) { s.key = trim(line.substr(2)); continue; }

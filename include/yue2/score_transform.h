@@ -21,8 +21,10 @@ std::string scale_abc_tempo(const std::string & abc, double factor);
 // note would leave the MIDI range.
 std::string transpose_abc(const std::string & abc, int semitones);
 
-// Rephrase aligned 4/4 scores in 6/8. Rounds to the score dialect's whole BPM.
+// Rephrase an aligned 4/4 score in 6/8, or a 6/8 one in 4/4, over about the
+// same length. Rounds to the score dialect's whole BPM.
 std::string rephrase_abc_6_8(const std::string & abc);
+std::string rephrase_abc_4_4(const std::string & abc);
 
 // Exchanges the notes of the Vocal and Ins lanes: the instrument part is sung
 // and the melody is played. Chord symbols stay where they are.

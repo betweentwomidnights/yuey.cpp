@@ -56,8 +56,11 @@ struct Voice {
 // notes that start before some later tick, the ones that can reach a span.
 std::size_t first_reaching(const std::vector<Span> & notes, std::uint64_t tick);
 
+struct MeterChange { std::uint64_t tick = 0; std::uint32_t numerator = 4, denominator = 4; };
+
 struct Parsed {
     std::uint32_t unit_denominator = 32;
+    std::vector<MeterChange> meters;  // from tick 0, as the Vocal lane writes them
     std::array<Voice, 2> voices;  // Vocal, Ins
     std::vector<std::vector<std::string>> line_segments;  // per line; empty for non-music
 
