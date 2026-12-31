@@ -768,7 +768,7 @@ void settings_and_inventory() {
     }
 
     // The capabilities list exactly what the server accepts and pins.
-    const auto server = slurp(fs::path(__FILE__).parent_path().parent_path() / "tools" / "server" / "training.h");
+    const auto server = slurp(fs::path(YUE2_SOURCE_DIR) / "tools" / "server" / "training.h");
     std::set<std::string> allowed;
     const std::regex key(R"re(key!="([a-z_]+)")re");
     for (std::sregex_iterator it(server.begin(), server.end(), key), end; it != end; ++it) allowed.insert((*it)[1]);
