@@ -65,6 +65,14 @@ if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ggml/CMakeLists.txt")
     endif()
 endif()
 
+# ggml's asserts put __FILE__ in the binary: a path from the repository's root, not from the build machine's home folder.
+# MSVC has no documented option for this.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT MSVC)
+    foreach(_language C CXX OBJC OBJCXX)
+        add_compile_options("$<$<COMPILE_LANGUAGE:${_language}>:-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}/=>")
+    endforeach()
+    add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}/=>")
+endif()
 add_subdirectory(ggml)
 
 add_library(yue2 STATIC
@@ -349,6 +357,7 @@ if(YUE2_BUILD_TESTS)
 
     add_executable(yue2-training-native-test tests/training_native_test.cpp)
     target_link_libraries(yue2-training-native-test PRIVATE yue2-training-support)
+    target_compile_definitions(yue2-training-native-test PRIVATE YUE2_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     yue2_enable_test_assertions(yue2-training-native-test)
     # With the tools built, also check the score MIDI roundtrip and yue2-train's
     # progress events; YUE2_VAE_ENCODER_TEST_MODEL adds the VAE integration.
